@@ -1,0 +1,154 @@
+# yaml-language-server: $schema=../schema/reviewsort.config.schema.json
+# Read from the base branch. A pull request that edits this file is routed to a human.
+version: 1
+mode: shadow
+
+identity:
+  from: botfault
+  botfault_config: .github/botfault.yml
+  # Used only when botfault.yml is not on the base branch.
+  # The lists match botfault's starting guesses.
+  detect:
+    authors:
+      - Copilot
+      - copilot-swe-agent[bot]
+      - devin-ai-integration[bot]
+      - google-labs-jules[bot]
+    branch_prefixes:
+      - copilot/
+      - codex/
+      - claude/
+      - cursor/
+      - jules/
+    body_signatures:
+      - "Generated with Claude Code"
+      - "Co-authored-by: Claude"
+    commit_trailers:
+      - "Generated with Claude Code"
+      - "Co-authored-by: Claude"
+    agent_names:
+      copilot:
+        - Copilot
+        - copilot-swe-agent
+        - copilot/
+      claude-code:
+        - claude/
+        - "Generated with Claude Code"
+        - "Co-authored-by: Claude"
+      codex:
+        - codex/
+      cursor:
+        - cursor/
+      jules:
+        - jules/
+        - google-labs-jules
+      devin:
+        - devin-ai-integration
+
+lanes:
+  labels:
+    auto_eligible: review/auto-eligible
+    light: review/light
+    human: review/human
+  fork: needs-human
+  default: light
+
+signals:
+  size:
+    ignore:
+      - "**/*.lock"
+      - "**/package-lock.json"
+      - "**/dist/**"
+      - "**/*.snap"
+    auto_max_lines: 80
+    auto_max_files: 5
+    light_max_lines: 400
+    light_max_files: 20
+  sensitive_paths:
+    - "**/migrations/**"
+    - "**/auth/**"
+    - "infra/**"
+    - "**/*.tf"
+  tests:
+    test_globs:
+      - "**/*.test.*"
+      - "**/*.spec.*"
+      - "tests/**"
+      - "__tests__/**"
+    source_globs:
+      - "src/**"
+      - "lib/**"
+    deleted_or_skipped_tests: human
+    source_without_tests: light
+  dependencies:
+    manifest_globs:
+      - package.json
+      - go.mod
+      - requirements*.txt
+      - Cargo.toml
+    on_change: light
+
+agents:
+  default:
+    max_lane: light
+  claude-code:
+    max_lane: auto_eligible
+    require_checks:
+      - coderabbit
+  copilot:
+    max_lane: light
+    exclude_requester_from_reviewers: true
+
+ci:
+  require: green
+  ignore_checks: []
+  ignore_own_workflow: true
+  botfault:
+    hold_while:
+      - flaky
+      - infra
+      - missing_context
+      - code_bug
+      - dependency
+    human_on:
+      - unknown
+      - setup
+      - scope_rejected
+      - review_rejected
+      - duplicate
+    closed_no_decision:
+      - scope_rejected
+      - review_rejected
+      - duplicate
+      - abandoned
+    struggle_bumps_lane:
+      handbacks_used: 1
+      to: light
+    max_handbacks: 2
+    max_reruns: 1
+    # A stale record is an unknown. One section of the spec says hold; the
+    # acceptance checks say human. human is the default and can be set to hold or ignore.
+    on_stale: human
+    label_prefix: agent-fail/
+    budgets_from: botfault
+
+review:
+  reviewers_from: CODEOWNERS
+  fallback:
+    - "@katiawheeler"
+  light:
+    count: 1
+  human:
+    count: 2
+    require_code_owner: true
+  exclude: []
+  exclude_bots: true
+  # How the person who launched the agent is found. Unverified per agent.
+  requester_from:
+    - assignee
+    - coauthor
+
+audit:
+  sample_rate: 0.10
+  artifact: true
+  keep_comment_history: true

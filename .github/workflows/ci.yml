@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: git diff --exit-code -- dist
+      - name: Reject merge, approve, and git writes in src
+        run: |
+          if grep -R -n -E 'pulls\.merge|pulls\.createReview|createOrUpdateFileContents|git push|/merges' src; then
+            echo "src contains a forbidden API call"
+            exit 1
+          fi

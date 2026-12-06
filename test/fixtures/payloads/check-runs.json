@@ -1,0 +1,15 @@
+{
+  "total_count": 2,
+  "check_runs": [
+    {
+      "name": "CI",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "coderabbit",
+      "status": "completed",
+      "conclusion": "success"
+    }
+  ]
+}
