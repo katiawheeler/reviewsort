@@ -26,7 +26,7 @@ inputs:
     required: false
     default: "true"
   comment-author:
-    description: Login that owns the sticky comment. Only a comment from this login is updated. Defaults to github-actions[bot].
+    description: Login that owns the sticky comment. Only a comment from this login is updated. Defaults to github-actions[bot], the login of the default GITHUB_TOKEN. A personal access token or a GitHub App posts as a different login, so set this to that login or every run creates a new comment.
     required: false
     default: "github-actions[bot]"
 outputs:

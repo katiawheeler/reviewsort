@@ -150813,6 +150813,7 @@ const ALLOWED_CALLS = [
     "checks.listForRef",
     "repos.getCombinedStatusForRef",
     "repos.getContent",
+    "repos.getCommit",
     "actions.listArtifactsForRepo",
     "actions.downloadArtifact",
     "issues.listComments",
@@ -151000,6 +151001,14 @@ class ActionGitHub {
             app: check.app?.slug ?? null,
         }));
     }
+    async getCommit(sha) {
+        const response = await this.octokit.rest.repos.getCommit({
+            owner: this.owner,
+            repo: this.name,
+            ref: sha,
+        });
+        return response.data.commit.message;
+    }
     async listStatuses(sha) {
         const response = await this.octokit.rest.repos.getCombinedStatusForRef({
             owner: this.owner,
@@ -151031,6 +151040,7 @@ class ActionGitHub {
                     expired: Boolean(artifact.expired),
                     headSha: run?.head_sha ?? "",
                     headRepositoryId: run?.head_repository_id ?? null,
+                    sizeInBytes: artifact.size_in_bytes ?? null,
                 });
             }
             if (response.data.artifacts.length < 100)
@@ -164989,12 +164999,19 @@ function builtinFloorGlobs(configPath, botfaultConfigPath) {
         { pattern: botfaultConfigPath, kind: "botfault-config" },
         { pattern: "**/AGENTS.md", kind: "instructions" },
         { pattern: "**/CLAUDE.md", kind: "instructions" },
+        { pattern: "**/CLAUDE*.md", kind: "instructions" },
         { pattern: "**/GEMINI.md", kind: "instructions" },
         { pattern: "**/.cursorrules", kind: "instructions" },
         { pattern: "**/.windsurfrules", kind: "instructions" },
         { pattern: ".cursor/**", kind: "instructions" },
         { pattern: ".claude/settings.json", kind: "instructions" },
         { pattern: "**/.claude/settings.json", kind: "instructions" },
+        { pattern: ".claude/**", kind: "instructions" },
+        { pattern: "**/.claude/**", kind: "instructions" },
+        { pattern: ".mcp.json", kind: "instructions" },
+        { pattern: "**/.mcp.json", kind: "instructions" },
+        { pattern: ".github/prompts/**", kind: "instructions" },
+        { pattern: "**/.github/prompts/**", kind: "instructions" },
         { pattern: ".github/copilot-instructions.md", kind: "instructions" },
         { pattern: "**/.github/copilot-instructions.md", kind: "instructions" },
         { pattern: ".github/instructions/*.instructions.md", kind: "instructions" },
@@ -165428,7 +165445,8 @@ function evaluate(input) {
     else {
         note("checks:required", checkFloor.required.length > 0);
     }
-    if (!input.agent && lanes_laneRank(lane) < lanes_laneRank(input.config.lanes.defaultLane)) {
+    // Floor for every author, before max_lane. An agent cannot land looser than a human.
+    if (lanes_laneRank(lane) < lanes_laneRank(input.config.lanes.defaultLane)) {
         raise(input.config.lanes.defaultLane);
         note("default:lane", true, input.config.lanes.defaultLane);
         reasons.push(`No tighter rule matched, so the default lane is ${laneProse(input.config.lanes.defaultLane)}.`);
@@ -166132,6 +166150,18 @@ function parseHandle(handle) {
 const LOCAL = 0x04034b50;
 const CENTRAL = 0x02014b50;
 const EOCD = 0x06054b50;
+/** Inflated JSON cap. A larger expansion is rejected before it is allocated. */
+const MAX_JSON_BYTES = 1 << 20;
+/** Compressed entry cap, and the largest artifact body we will inflate. */
+const MAX_ENTRY_BYTES = 2 << 20;
+/** Whole zip cap. Artifact listings above this are not downloaded. */
+const MAX_ZIP_BYTES = 4 << 20;
+class ZipRejectedError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "ZipRejectedError";
+    }
+}
 /**
  * JSON files in a zip, using the central directory for sizes.
  * @actions/artifact (archiver) sets general-purpose bit 3 and writes 0 in the
@@ -166139,6 +166169,8 @@ const EOCD = 0x06054b50;
  * A zip with only local headers still works when those headers carry sizes.
  */
 function readJsonFilesFromZip(buffer) {
+    if (buffer.length > MAX_ZIP_BYTES)
+        throw new ZipRejectedError("zip is larger than 4 MiB");
     const eocd = findEocd(buffer);
     if (eocd < 0)
         return readLocalHeaders(buffer);
@@ -166182,6 +166214,8 @@ function findEocd(buffer) {
 function readLocal(buffer, localOffset, method, compressed) {
     if (compressed === 0xffffffff || localOffset < 0 || localOffset + 30 > buffer.length)
         return null;
+    if (compressed > MAX_ENTRY_BYTES)
+        throw new ZipRejectedError("compressed zip entry is larger than 2 MiB");
     if (buffer.readUInt32LE(localOffset) !== LOCAL)
         return null;
     const nameLength = buffer.readUInt16LE(localOffset + 26);
@@ -166221,16 +166255,32 @@ function readLocalHeaders(buffer) {
     return files;
 }
 function zip_decode(payload, method) {
-    try {
-        if (method === 0)
-            return payload.toString("utf8");
-        if (method === 8)
-            return (0,external_node_zlib_.inflateRawSync)(payload).toString("utf8");
+    if (method === 0) {
+        if (payload.length > MAX_JSON_BYTES)
+            throw new ZipRejectedError("zip entry is larger than 1 MiB");
+        return payload.toString("utf8");
     }
-    catch {
+    if (method !== 8)
+        return null;
+    if (payload.length > MAX_ENTRY_BYTES)
+        throw new ZipRejectedError("compressed zip entry is larger than 2 MiB");
+    try {
+        return (0,external_node_zlib_.inflateRawSync)(payload, { maxOutputLength: MAX_JSON_BYTES }).toString("utf8");
+    }
+    catch (error) {
+        if (isTooLarge(error))
+            throw new ZipRejectedError("zip entry expands past 1 MiB");
         return null;
     }
-    return null;
+}
+function isTooLarge(error) {
+    if (!error || typeof error !== "object")
+        return false;
+    const code = "code" in error ? String(error.code) : "";
+    if (code === "ERR_BUFFER_TOO_LARGE")
+        return true;
+    const message = error instanceof Error ? error.message : "";
+    return /maxOutputLength|too large/i.test(message);
 }
 
 ;// CONCATENATED MODULE: ./src/run.ts
@@ -166354,22 +166404,19 @@ async function routePullRequest(options, number, eventHead, runId, warn) {
     const checks = await options.github.listChecks(headSha);
     const statuses = await options.github.listStatuses(headSha);
     const codeowners = await loadCodeowners(options, pull.baseSha);
-    const botfault = await loadBotfault(options, pull, active, warn);
-    const ignoreChecks = [...active.ci.ignoreChecks];
-    if (active.ci.ignoreOwnWorkflow) {
-        if (options.workflowName)
-            ignoreChecks.push(options.workflowName);
-        if (options.jobName)
-            ignoreChecks.push(options.jobName);
-    }
+    const commitMessages = await headCommitMessages(options, headSha, warn);
     const agent = identity.detect
         ? detectAgent({
             authorLogin: pull.userLogin,
             branch: pull.headRef,
             body: pull.body,
-            commitMessages: commitMessagesFromPayload(options.payload),
+            commitMessages,
         }, identity.detect)
         : null;
+    const botfault = await loadBotfault(options, pull, active, Boolean(agent), warn);
+    const ignoreChecks = [...active.ci.ignoreChecks];
+    if (active.ci.ignoreOwnWorkflow && options.workflowName)
+        ignoreChecks.push(options.workflowName);
     const evaluation = {
         config: active,
         configPath: options.configPath,
@@ -166397,7 +166444,7 @@ async function routePullRequest(options, number, eventHead, runId, warn) {
             `The config on the base branch could not be read (${loaded.error}), so the lane is human.`,
         ];
     }
-    const exclude = excludeLogins(active, pull, agent?.name ?? null, commitMessagesFromPayload(options.payload));
+    const exclude = excludeLogins(active, pull, agent?.name ?? null, commitMessages);
     const reviews = await options.github.listReviews(number);
     const alreadyReviewed = reviews
         .filter((review) => sameSha(review.commitId, headSha) && review.userLogin)
@@ -166598,7 +166645,7 @@ async function loadCodeowners(options, baseSha) {
     }
     return { text: null, state: "missing" };
 }
-async function loadBotfault(options, pull, config, warn) {
+async function loadBotfault(options, pull, config, isAgent, warn) {
     const text = options.botfaultRecordText.trim();
     if (text) {
         const parsed = parseBotfaultRecordJson(text);
@@ -166621,7 +166668,11 @@ async function loadBotfault(options, pull, config, warn) {
                 return found;
         }
         catch (error) {
-            warn(`botfault artifact lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+            const message = error instanceof Error ? error.message : String(error);
+            warn(`botfault artifact lookup failed: ${message}`);
+            // An agent pull request must not fall through to "no record" and a looser lane.
+            if (isAgent)
+                return { verdict: null, stale: true };
         }
     }
     const causes = pull.labels
@@ -166651,42 +166702,35 @@ async function botfaultFromArtifacts(options, pullNumber, headSha) {
     const artifacts = (await options.github.listArtifacts(BOTFAULT_ARTIFACT))
         .filter((artifact) => !artifact.expired && artifact.name === BOTFAULT_ARTIFACT)
         .filter((artifact) => artifact.headRepositoryId != null && artifact.headRepositoryId === repositoryId)
+        .filter((artifact) => sameSha(artifact.headSha, headSha))
         .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-    let sawThisPr = false;
-    let expectedMissing = false;
-    let fresh = null;
+    if (artifacts.length === 0)
+        return null;
     for (const artifact of artifacts) {
+        if (artifact.sizeInBytes != null && artifact.sizeInBytes > MAX_ZIP_BYTES) {
+            throw new ZipRejectedError(`botfault artifact ${artifact.id} is ${artifact.sizeInBytes} bytes`);
+        }
         const zip = await options.github.downloadArtifact(artifact.id);
         const entries = readJsonFilesFromZip(zip);
-        const records = [];
         for (const json of entries) {
             let value;
             try {
                 value = JSON.parse(json);
             }
             catch {
-                continue;
+                throw new ZipRejectedError("botfault artifact JSON could not be parsed");
             }
             if (!run_isRecord(value) || value.pr !== pullNumber)
                 continue;
             const parsed = parseBotfaultRecord(value);
-            if (parsed)
-                records.push(parsed);
-        }
-        if (records.length === 0 && sameSha(artifact.headSha, headSha))
-            expectedMissing = true;
-        for (const parsed of records) {
-            sawThisPr = true;
+            if (!parsed)
+                throw new ZipRejectedError("botfault record could not be parsed");
             if (sameSha(parsed.headSha, headSha)) {
-                fresh = { ...parsed, fresh: true, source: "artifact" };
+                return { verdict: { ...parsed, fresh: true, source: "artifact" }, stale: false };
             }
         }
     }
-    if (fresh)
-        return { verdict: fresh, stale: false };
-    if (sawThisPr || expectedMissing)
-        return { verdict: null, stale: true };
-    return null;
+    return { verdict: null, stale: true };
 }
 function excludeLogins(config, pull, agentName, commitMessages) {
     const excluded = config.review.exclude.map((handle) => handle.replace(/^@/, ""));
@@ -166720,15 +166764,15 @@ function coauthorLogins(text) {
     }
     return logins;
 }
-function commitMessagesFromPayload(payload) {
-    if (!run_isRecord(payload))
+async function headCommitMessages(options, sha, warn) {
+    try {
+        const message = await options.github.getCommit(sha);
+        return message ? [message] : [];
+    }
+    catch (error) {
+        warn(`Could not read head commit ${sha}: ${error instanceof Error ? error.message : String(error)}. Commit trailers are ignored for this run.`);
         return [];
-    const run = run_isRecord(payload.workflow_run) ? payload.workflow_run : null;
-    const messages = [];
-    const head = run && run_isRecord(run.head_commit) ? run.head_commit : null;
-    if (head && typeof head.message === "string")
-        messages.push(head.message);
-    return messages;
+    }
 }
 function sizeFromDecision(decision, files) {
     const signal = decision.signals.find((item) => item.id === "size");
@@ -166848,7 +166892,6 @@ async function main() {
         configPath: getInput("config") || ".github/reviewsort.yml",
         actorLogin: process.env.GITHUB_ACTOR ?? null,
         workflowName: process.env.GITHUB_WORKFLOW ?? null,
-        jobName: process.env.GITHUB_JOB ?? null,
         commentAuthor: getInput("comment-author"),
         botfaultRecordText: getInput("botfault-record"),
         artifactFallback: parseBool(getInput("botfault-artifact-fallback"), true),

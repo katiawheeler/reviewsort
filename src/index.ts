@@ -23,7 +23,6 @@ async function main(): Promise<void> {
     configPath: core.getInput("config") || ".github/reviewsort.yml",
     actorLogin: process.env.GITHUB_ACTOR ?? null,
     workflowName: process.env.GITHUB_WORKFLOW ?? null,
-    jobName: process.env.GITHUB_JOB ?? null,
     commentAuthor: core.getInput("comment-author"),
     botfaultRecordText: core.getInput("botfault-record"),
     artifactFallback: parseBool(core.getInput("botfault-artifact-fallback"), true),

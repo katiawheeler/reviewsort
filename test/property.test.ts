@@ -99,14 +99,10 @@ describe("decision properties", () => {
     for (let i = 0; i < 40; i += 1) {
       const files = filesFrom(random, i % 7 === 0 ? ["db/migrations/002.sql"] : []);
       const human = evaluate(input(files, true, "feature/work", "octocat"));
-      const rulesOnly = evaluate({
-        ...input(files, true, "feature/work", "octocat"),
-        config: { ...config, lanes: { ...config.lanes, defaultLane: "auto_eligible" } },
-      });
       const copilot = evaluate(input(files, true, "copilot/work", "copilot-swe-agent[bot]"));
       const claude = evaluate(input(files, true, "claude/work", "octocat"));
       expect(decisionStrictness(copilot)).toBeGreaterThanOrEqual(decisionStrictness(human));
-      expect(decisionStrictness(claude)).toBeGreaterThanOrEqual(decisionStrictness(rulesOnly));
+      expect(decisionStrictness(claude)).toBeGreaterThanOrEqual(decisionStrictness(human));
     }
   });
 

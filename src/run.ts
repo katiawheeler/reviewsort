@@ -14,7 +14,7 @@ import type { GitHub, IssueComment, PullRequestDetails } from "./github.js";
 import type { Lane } from "./lanes.js";
 import { renderSummary, sha256Text, type ReviewsortRecord } from "./record.js";
 import { chooseReviewers } from "./reviewers.js";
-import { readJsonFilesFromZip } from "./zip.js";
+import { MAX_ZIP_BYTES, ZipRejectedError, readJsonFilesFromZip } from "./zip.js";
 
 const CODEOWNERS_PATHS = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
 const LABEL_COLORS: Record<string, { color: string; description: string }> = {
@@ -31,7 +31,6 @@ export interface RunOptions {
   configPath: string;
   actorLogin: string | null;
   workflowName: string | null;
-  jobName: string | null;
   /** Login that owns the sticky comment. Defaults to github-actions[bot]. */
   commentAuthor?: string;
   botfaultRecordText: string;
@@ -166,24 +165,21 @@ async function routePullRequest(
   const checks = await options.github.listChecks(headSha);
   const statuses = await options.github.listStatuses(headSha);
   const codeowners = await loadCodeowners(options, pull.baseSha);
-  const botfault = await loadBotfault(options, pull, active, warn);
-  const ignoreChecks = [...active.ci.ignoreChecks];
-  if (active.ci.ignoreOwnWorkflow) {
-    if (options.workflowName) ignoreChecks.push(options.workflowName);
-    if (options.jobName) ignoreChecks.push(options.jobName);
-  }
-
+  const commitMessages = await headCommitMessages(options, headSha, warn);
   const agent = identity.detect
     ? detectAgent(
         {
           authorLogin: pull.userLogin,
           branch: pull.headRef,
           body: pull.body,
-          commitMessages: commitMessagesFromPayload(options.payload),
+          commitMessages,
         },
         identity.detect,
       )
     : null;
+  const botfault = await loadBotfault(options, pull, active, Boolean(agent), warn);
+  const ignoreChecks = [...active.ci.ignoreChecks];
+  if (active.ci.ignoreOwnWorkflow && options.workflowName) ignoreChecks.push(options.workflowName);
 
   const evaluation: EvaluationInput = {
     config: active,
@@ -213,7 +209,7 @@ async function routePullRequest(
     ];
   }
 
-  const exclude = excludeLogins(active, pull, agent?.name ?? null, commitMessagesFromPayload(options.payload));
+  const exclude = excludeLogins(active, pull, agent?.name ?? null, commitMessages);
   const reviews = await options.github.listReviews(number);
   const alreadyReviewed = reviews
     .filter((review) => sameSha(review.commitId, headSha) && review.userLogin)
@@ -468,6 +464,7 @@ async function loadBotfault(
   options: RunOptions,
   pull: PullRequestDetails,
   config: ReviewsortConfig,
+  isAgent: boolean,
   warn: (message: string) => void,
 ): Promise<{ verdict: BotfaultVerdict | null; stale: boolean }> {
   const text = options.botfaultRecordText.trim();
@@ -489,7 +486,10 @@ async function loadBotfault(
       const found = await botfaultFromArtifacts(options, pull.number, pull.headSha);
       if (found) return found;
     } catch (error) {
-      warn(`botfault artifact lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+      const message = error instanceof Error ? error.message : String(error);
+      warn(`botfault artifact lookup failed: ${message}`);
+      // An agent pull request must not fall through to "no record" and a looser lane.
+      if (isAgent) return { verdict: null, stale: true };
     }
   }
   const causes = pull.labels
@@ -524,36 +524,31 @@ async function botfaultFromArtifacts(
   const artifacts = (await options.github.listArtifacts(BOTFAULT_ARTIFACT))
     .filter((artifact) => !artifact.expired && artifact.name === BOTFAULT_ARTIFACT)
     .filter((artifact) => artifact.headRepositoryId != null && artifact.headRepositoryId === repositoryId)
+    .filter((artifact) => sameSha(artifact.headSha, headSha))
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-  let sawThisPr = false;
-  let expectedMissing = false;
-  let fresh: BotfaultVerdict | null = null;
+  if (artifacts.length === 0) return null;
   for (const artifact of artifacts) {
+    if (artifact.sizeInBytes != null && artifact.sizeInBytes > MAX_ZIP_BYTES) {
+      throw new ZipRejectedError(`botfault artifact ${artifact.id} is ${artifact.sizeInBytes} bytes`);
+    }
     const zip = await options.github.downloadArtifact(artifact.id);
     const entries = readJsonFilesFromZip(zip);
-    const records = [];
     for (const json of entries) {
       let value: unknown;
       try {
         value = JSON.parse(json) as unknown;
       } catch {
-        continue;
+        throw new ZipRejectedError("botfault artifact JSON could not be parsed");
       }
       if (!isRecord(value) || value.pr !== pullNumber) continue;
       const parsed = parseBotfaultRecord(value);
-      if (parsed) records.push(parsed);
-    }
-    if (records.length === 0 && sameSha(artifact.headSha, headSha)) expectedMissing = true;
-    for (const parsed of records) {
-      sawThisPr = true;
+      if (!parsed) throw new ZipRejectedError("botfault record could not be parsed");
       if (sameSha(parsed.headSha, headSha)) {
-        fresh = { ...parsed, fresh: true, source: "artifact" };
+        return { verdict: { ...parsed, fresh: true, source: "artifact" }, stale: false };
       }
     }
   }
-  if (fresh) return { verdict: fresh, stale: false };
-  if (sawThisPr || expectedMissing) return { verdict: null, stale: true };
-  return null;
+  return { verdict: null, stale: true };
 }
 
 function excludeLogins(
@@ -590,13 +585,20 @@ function coauthorLogins(text: string): string[] {
   return logins;
 }
 
-function commitMessagesFromPayload(payload: unknown): string[] {
-  if (!isRecord(payload)) return [];
-  const run = isRecord(payload.workflow_run) ? payload.workflow_run : null;
-  const messages: string[] = [];
-  const head = run && isRecord(run.head_commit) ? run.head_commit : null;
-  if (head && typeof head.message === "string") messages.push(head.message);
-  return messages;
+async function headCommitMessages(
+  options: RunOptions,
+  sha: string,
+  warn: (message: string) => void,
+): Promise<string[]> {
+  try {
+    const message = await options.github.getCommit(sha);
+    return message ? [message] : [];
+  } catch (error) {
+    warn(
+      `Could not read head commit ${sha}: ${error instanceof Error ? error.message : String(error)}. Commit trailers are ignored for this run.`,
+    );
+    return [];
+  }
 }
 
 function sizeFromDecision(

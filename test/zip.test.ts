@@ -1,7 +1,8 @@
 import archiver from "archiver";
+import { readFileSync } from "node:fs";
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { readJsonFilesFromZip, readJsonFromZip } from "../src/zip.js";
+import { ZipRejectedError, readJsonFilesFromZip, readJsonFromZip } from "../src/zip.js";
 
 function localOnly(json: string): Buffer {
   const name = Buffer.from("record.json");
@@ -45,5 +46,18 @@ describe("artifact zip", () => {
     expect(files).toContain(first);
     expect(files).toContain(second);
     expect(files).toHaveLength(2);
+  });
+
+  it("rejects an entry that expands past 1 MiB", async () => {
+    const zip = await archiverZip({ "bomb.json": "x".repeat((1 << 20) + 64) });
+    expect(() => readJsonFilesFromZip(zip)).toThrow(ZipRejectedError);
+  });
+
+  it("reads the committed archiver artifact fixture", () => {
+    const zip = readFileSync("test/fixtures/payloads/botfault-record.zip");
+    const files = readJsonFilesFromZip(zip);
+    expect(files.some((text) => text.includes('"schema":"botfault/v1"') || text.includes('"schema": "botfault/v1"'))).toBe(
+      true,
+    );
   });
 });

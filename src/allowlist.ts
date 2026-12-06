@@ -6,6 +6,7 @@ export const ALLOWED_CALLS = [
   "checks.listForRef",
   "repos.getCombinedStatusForRef",
   "repos.getContent",
+  "repos.getCommit",
   "actions.listArtifactsForRepo",
   "actions.downloadArtifact",
   "issues.listComments",

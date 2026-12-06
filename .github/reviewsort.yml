@@ -51,9 +51,9 @@ lanes:
     light: review/light
     human: review/human
   fork: needs-human
-  # Human authors who hit no tighter rule use this lane.
-  # Set auto_eligible if a small human diff should skip a person.
-  # An agent can still be auto_eligible when that agent's max_lane says so.
+  # Floor for every author, applied before max_lane. An agent cannot land
+  # looser than a human on the same diff. Set auto_eligible if a small diff,
+  # human or agent, should skip a person.
   default: light
 
 signals:
@@ -94,6 +94,7 @@ signals:
 agents:
   default:
     max_lane: light
+  # max_lane can only raise. With default: light this opt-in stays at light.
   claude-code:
     max_lane: auto_eligible
     require_checks:

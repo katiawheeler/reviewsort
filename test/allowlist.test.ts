@@ -53,7 +53,9 @@ describe("octokit allowlist", () => {
   });
 
   it("lists the reviewsort calls and nothing that merges or approves", () => {
+    expect(ALLOWED_CALLS).toContain("repos.getCommit");
     expect(ALLOWED_CALLS).toContain("pulls.get");
+    expect(ALLOWED_CALLS.join(" ")).not.toContain("pulls.listCommits");
     expect(ALLOWED_CALLS).toContain("issues.createComment");
     expect(ALLOWED_CALLS).toContain("pulls.requestReviewers");
     expect(ALLOWED_CALLS.join(" ")).not.toContain("merge");

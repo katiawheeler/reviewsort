@@ -144,6 +144,15 @@ export class ActionGitHub implements GitHub {
     }));
   }
 
+  async getCommit(sha: string): Promise<string> {
+    const response = await this.octokit.rest.repos.getCommit({
+      owner: this.owner,
+      repo: this.name,
+      ref: sha,
+    });
+    return response.data.commit.message;
+  }
+
   async listStatuses(sha: string): Promise<StatusInfo[]> {
     const response = await this.octokit.rest.repos.getCombinedStatusForRef({
       owner: this.owner,
@@ -176,6 +185,7 @@ export class ActionGitHub implements GitHub {
           expired: Boolean(artifact.expired),
           headSha: run?.head_sha ?? "",
           headRepositoryId: run?.head_repository_id ?? null,
+          sizeInBytes: artifact.size_in_bytes ?? null,
         });
       }
       if (response.data.artifacts.length < 100) break;

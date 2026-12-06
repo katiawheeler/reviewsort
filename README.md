@@ -39,11 +39,11 @@ jobs:
 
 The workflow file has to live on the default branch. `workflows` must match the `name:` of the CI workflow you watch. Pin a full commit SHA. There is no release tag yet.
 
-Give the job read on contents, checks, statuses, and actions, and write on pull requests and issues. Do not grant contents write. `statuses: read` is what `getCombinedStatusForRef` needs when permissions are set explicitly. A workflow with those permissions is in [`.github/workflows/reviewsort.yml`](.github/workflows/reviewsort.yml). Copy [`.github/reviewsort.yml`](.github/reviewsort.yml) to the default branch. The action reads that file from the base branch through the API. It does not check out pull request code.
+Give the job read on contents, checks, statuses, and actions, and write on pull requests and issues. Do not grant contents write. `statuses: read` is granted because the combined-status API documents that permission for `getCombinedStatusForRef` when permissions are explicit. That requirement has not been confirmed against a live token. A workflow with those permissions is in [`.github/workflows/reviewsort.yml`](.github/workflows/reviewsort.yml). Copy [`.github/reviewsort.yml`](.github/reviewsort.yml) to the default branch. The action reads that file from the base branch through the API. It does not check out pull request code.
 
 Same-repo pull requests only in that example. A fork is always a human lane. The `needs-human` label is a write, so the sample job skips forks and never applies it. A live run that does see a fork pull request applies that label and does not request reviewers or comment.
 
-The sample workflow also runs on `check_suite: completed` and `pull_request: ready_for_review`, so a hold (CI still pending, or a draft) is decided again when the other checks finish or the pull request is marked ready. Checkout stays on the default branch for every event. Concurrency is the pull request number, or the head branch, so two pushes to the same branch do not race.
+The sample workflow also runs on `check_suite: completed` and `pull_request: ready_for_review`, so a hold (CI still pending, or a draft) is decided again when the other checks finish or the pull request is marked ready. `workflow_run` and `check_suite` use the workflow file on the default branch. `pull_request` uses the workflow file from the pull request head, and the checkout step then checks out the default branch. Config is still read from the base SHA. Each completed check suite from another app starts another run. GitHub does not re-trigger this workflow for suites that GitHub Actions itself creates, so the action does not loop on its own run. Concurrency uses the head branch for every event and does not cancel a running job, so a label write is not cut off before the comment. Two overlapping runs can each write the comment; the later one wins.
 
 ## Shadow rollout
 
@@ -57,15 +57,16 @@ Until botfault emits a record for green runs, a record from an older commit is s
 
 The decision is a pure function. Later rules can only raise the lane. Order:
 
-1. Hard floors, always human: fork, a file list truncated at 3000 files, unreadable config, and any change to workflows, CODEOWNERS, this config, botfault's config, agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/settings.json`, Copilot instructions, `.windsurfrules`, Cursor rules), `dependabot.yml`, `Makefile`, `.github/actions/**`, `action.yml`, or a Dockerfile. Matching is case-insensitive, so `agents.md` is the same floor. These paths are not in the config so a pull request cannot delete them.
+1. Hard floors, always human: fork, a file list truncated at 3000 files, unreadable config, and any change to workflows, CODEOWNERS, this config, botfault's config, agent instruction files (`AGENTS.md`, `CLAUDE.md`, `CLAUDE*.md`, `GEMINI.md`, `.claude/**`, `.mcp.json`, `.github/prompts/**`, Copilot instructions, `.windsurfrules`, Cursor rules), `dependabot.yml`, `Makefile`, `.github/actions/**`, `action.yml`, or a Dockerfile. Matching is case-insensitive, so `agents.md` is the same floor. These paths are not in the config so a pull request cannot delete them.
 2. Hold while CI is missing, pending, or red, including when the botfault record is stale. A fresh botfault cause that still has hand-backs or a rerun left also holds. Nobody is requested.
 3. Hold for a draft, once CI is green, unless a floor already requires a human.
 4. A stale botfault record on a green commit: human by default (`on_stale`).
 5. While CI is not green, botfault causes in `human_on`, or a fix loop that is used up, are human.
 6. Configured sensitive paths, deleted or skipped tests (including `.only`, `xdescribe`, and `t.Skip`), and diffs above the light caps: human.
-7. Source without tests, dependency manifests, diffs above the auto caps, a missing or failed required check, and a struggle bump: at least light. A missing required check is not auto-eligible. It is not human, so a later `check_suite` run can still reach `auto_eligible` once that check exists and succeeded.
-8. Human authors who hit no tighter rule use `lanes.default` (light). An agent's `max_lane` is separate. The default agent block is light, so an agent reaches `auto_eligible` only when you opt that agent in. Set `lanes.default` to `auto_eligible` if a small human diff should skip a person.
-9. An audit sample, chosen from a hash of the head SHA, sends some `auto_eligible` pull requests to light on purpose.
+7. Source without tests, dependency manifests, diffs above the auto caps, and a missing or failed required check: at least light. A missing required check is not auto-eligible. It is not human, so a later `check_suite` run can still reach `auto_eligible` once that check exists and succeeded and the default lane allows it.
+8. `lanes.default` is a floor for every author, human or agent, and it is applied before `max_lane`. With the sample default of light, an opted-in agent stays at least light. `auto_eligible` is reachable only when `lanes.default` is `auto_eligible` and that agent's `max_lane` allows it.
+9. `max_lane` can only raise. A struggle bump runs after that. One hand-back on a green run raises `auto_eligible` to light.
+10. An audit sample, chosen from a hash of the head SHA, sends some `auto_eligible` pull requests to light on purpose.
 
 `auto_eligible` means the policy does not require a person. It is not an approval.
 
@@ -83,13 +84,13 @@ The sample is [`.github/reviewsort.yml`](.github/reviewsort.yml). Editors can us
 | `identity.from` | `botfault` reads the detect block from `botfault_config`. A local `detect` block is the fallback when that file is absent, and the only source when `from` is `local`. |
 | `identity.detect` | Same fields as botfault: `authors`, `branch_prefixes`, `body_signatures`, `commit_trailers`, `agent_names`. First match wins. |
 | `lanes.labels` | One label per lane. Live mode leaves exactly one of them on the pull request. |
-| `lanes.default` | Lane for a human author when no tighter rule matched. Default `light`. Agents use `max_lane` instead, so an opted-in agent can still be `auto_eligible`. |
+| `lanes.default` | Floor for every author when no tighter rule matched, applied before `max_lane`. Default `light`. An agent cannot land looser than this. |
 | `lanes.fork` | Label used for a fork in live mode. Default `needs-human`. |
 | `signals.size` | Ignore globs, then line and file caps. Above the auto caps is at least light. Above the light caps is human. Ignore globs apply to size only. |
 | `signals.sensitive_paths` | Extra globs that are always human. Added to the built-in floors. |
 | `signals.tests` | Test and source globs. Deleted tests, or a new `.skip`, `.only`, `xit(`, `xdescribe(`, `t.Skip`, or `@pytest.mark.skip`, use `deleted_or_skipped_tests` (human). Source with no test file uses `source_without_tests` (light). |
 | `signals.dependencies` | Manifest globs. A change uses `on_change` (light). |
-| `agents.<name>.max_lane` | Loosest lane that agent may stay at. `default` is light. Opt in with `auto_eligible`. |
+| `agents.<name>.max_lane` | Raises the lane when the decision is looser than this. It cannot undercut `lanes.default`. `default` is light. |
 | `agents.<name>.require_checks` | Checks that must be `success` before `auto_eligible`, each with `name` and the GitHub App `app` slug. A job with the same name from another app does not count. A missing check is not auto-eligible (light) until a later run sees it. A failed check is at least light. |
 | `agents.<name>.exclude_requester_from_reviewers` | Skip the person who launched the agent. See assumptions below. |
 | `ci.botfault.hold_while` | Causes that hold while the loop is open. |
@@ -98,7 +99,7 @@ The sample is [`.github/reviewsort.yml`](.github/reviewsort.yml). Editors can us
 | `ci.botfault.struggle_bumps_lane` | After this many hand-backs on a green run, raise the lane. Default is one hand-back, to light. |
 | `ci.botfault.on_stale` | What a stale record does once CI is green: `human` (default), `hold`, or `ignore`. While CI is not green the run holds either way. |
 | `ci.botfault.max_handbacks` / `max_reruns` | Loop budgets. With `budgets_from: botfault`, numbers in botfault's own config win when that file is present. |
-| `ci.ignore_own_workflow` | Ignore a check whose name is this workflow or this job (`GITHUB_JOB`). GitHub names the check after the job. Default true. |
+| `ci.ignore_own_workflow` | Ignore a check whose name is this workflow (`GITHUB_WORKFLOW`). The job id is not ignored, so a check named `route` still counts. Default true. |
 | `review` | CODEOWNERS from the base branch, how many people per lane, fallback handles, and logins to skip. |
 | `review.requester_from` | Where to look for the launching person: `assignee`, `coauthor`, `author`. `coauthor` reads `Co-authored-by` trailers on the head commit only, not the pull request body. |
 | `audit.sample_rate` | Share of `auto_eligible` pull requests sent to light. The choice is a hash of the head SHA. |
@@ -119,13 +120,13 @@ The sample is [`.github/reviewsort.yml`](.github/reviewsort.yml). Editors can us
 | Workflow artifact and job summary | yes | yes |
 | Approve, merge, push, or checkout of pull request code | never | never |
 
-The wrapped client exposes `rest` and nothing else. `request`, `graphql`, and `paginate` throw, as does any `rest` call outside the list: `pulls.get`, `pulls.listFiles`, `pulls.listReviews`, `pulls.requestReviewers`, `checks.listForRef`, `repos.getCombinedStatusForRef`, `repos.getContent`, `actions.listArtifactsForRepo`, `actions.downloadArtifact`, `issues.listComments`, `issues.createComment`, `issues.updateComment`, `issues.addLabels`, `issues.removeLabel`, and `issues.createLabel`. `pulls.merge` and `pulls.createReview` throw.
+The wrapped client exposes `rest` and nothing else. `request`, `graphql`, and `paginate` throw, as does any `rest` call outside the list: `pulls.get`, `pulls.listFiles`, `pulls.listReviews`, `pulls.requestReviewers`, `checks.listForRef`, `repos.getCombinedStatusForRef`, `repos.getContent`, `repos.getCommit`, `actions.listArtifactsForRepo`, `actions.downloadArtifact`, `issues.listComments`, `issues.createComment`, `issues.updateComment`, `issues.addLabels`, `issues.removeLabel`, and `issues.createLabel`. `pulls.merge` and `pulls.createReview` throw.
 
 ## Records
 
 Each head SHA gets a `reviewsort/v1` JSON object. Fields may be added within this major version. The record includes the policy path, the base SHA, a hash of the policy file, the signals and where they came from, the rule trace, and what was written. The schema is [`schema/reviewsort.record.schema.json`](schema/reviewsort.record.schema.json).
 
-The sticky comment starts with `<!-- reviewsort:sticky -->`. History sits in `<!-- reviewsort:history ... -->`. Those markers are not botfault's. Only a comment from `github-actions[bot]` (or the `comment-author` input) is updated. A copy of the marker on a person's comment, or on another bot's comment, is left alone. On `workflow_run`, `GITHUB_ACTOR` is the person who pushed, so the lookup does not use it.
+The sticky comment starts with `<!-- reviewsort:sticky -->`. History sits in `<!-- reviewsort:history ... -->`. Those markers are not botfault's. Only a comment from `github-actions[bot]` (or the `comment-author` input) is updated. A copy of the marker on a person's comment, or on another bot's comment, is left alone. On `workflow_run`, `GITHUB_ACTOR` is the person who pushed, so the lookup does not use it. `comment-author` has to be the account that actually posts. The default matches `GITHUB_TOKEN`. A personal access token or a GitHub App posts as a different login, so set `comment-author` to that login or every run creates a new comment.
 
 Outputs are `lane`, `record`, and `hold`.
 
@@ -144,11 +145,11 @@ Preferred input is the `record` output of a botfault step in the same job:
     mode: shadow
 ```
 
-If that input is empty, and `botfault-artifact-fallback` is true, reviewsort lists artifacts named `botfault-record`, following pages, and keeps the ones whose workflow run came from this repository. It reads every JSON file in the zip (botfault writes one file per pull request). A record whose `head_sha` matches is fresh. A record for this pull request with a different SHA is stale. An artifact for this commit that has no record for this pull request is stale too. An artifact from another repository is ignored. A label such as `agent-fail/code_bug` is the last resort. A label has no commit SHA, so it is treated as stale.
+If that input is empty, and `botfault-artifact-fallback` is true, reviewsort lists artifacts named `botfault-record`, following pages. It keeps the ones whose workflow run came from this repository, whose head SHA equals this pull request's head, and whose listed size is at most 4 MiB. Newest first. It downloads until the first fresh record for this pull request, then stops. A matching artifact with no fresh record is stale. An entry that expands past 1 MiB is rejected. A failed read or parse on an agent pull request is stale, so the lane does not fall through to "no record". On a human pull request the run warns and continues. An artifact from another repository, or from another commit, is not downloaded. A label such as `agent-fail/code_bug` is the last resort. A label has no commit SHA, so it is treated as stale.
 
 Agent detection is a vendored copy of botfault's `detect` at commit `63cef7e9193cb0aaa013d599ebb4101afb15a6c0`. The conformance test runs botfault's own detection cases against that copy. This duplication goes away when botfault publishes a shared package. Until then, reviewsort also runs without botfault: set `identity.from: local` or leave a `detect` block next to `from: botfault`.
 
-Commit messages are not fetched. `pulls.listCommits` is outside the allowlist. Trailer detection sees the workflow run's head commit message. It does not read `Co-authored-by` out of the pull request body, because the author of the pull request controls that text.
+The head commit message is read with `repos.getCommit` for `workflow_run`, `check_suite`, and `pull_request`, so identity and co-author exclusion do not depend on which event started the run. `pulls.listCommits` stays off the allowlist. The pull request body is not used for trailers, because the author of the pull request controls that text. If the commit read fails, the run warns and treats the message as empty for every trigger.
 
 `workflow_run.pull_requests` is sometimes empty, and the same is true of `check_suite`. This action does not call a commit-to-pull-request lookup, because that call is outside the allowlist. The run warns and writes nothing. It does not fail the job.
 
@@ -177,8 +178,8 @@ These are implemented so the action can run. They are not claims about GitHub's 
 - One hand-back is enough to raise `auto_eligible` to light. Change `struggle_bumps_lane` when you have shadow data.
 - Hand-back and rerun budgets default to botfault's 2 and 1.
 - Reviewer requests use `GITHUB_TOKEN`. Whether that notifies people the same way a user token does is not tested here.
-- A human author who hits no tighter rule lands on `lanes.default`, which is light. Set it to `auto_eligible` if that should change. An agent with `max_lane: auto_eligible` can still be auto-eligible on the same diff.
+- Every author who hits no tighter rule lands on `lanes.default`, which is light, and that floor is applied before `max_lane`. Set it to `auto_eligible` if a small diff, human or agent, should skip a person. `max_lane` cannot undercut that floor.
 - A missing config file is treated as unreadable, so the lane is human rather than a silent default.
-- The check whose name equals the workflow or the job id is ignored, so the action does not wait on itself. GitHub's check name is the job name. That was not confirmed against a live check run.
-- `statuses: read` is included because the combined-status API rejects a token that lacks it when permissions are explicit. That was not confirmed against a live token.
+- The check whose name equals the workflow name is ignored, so the action does not wait on itself. The job id is not ignored. GitHub's displayed check name was not confirmed against a live check run.
+- `statuses: read` is included because the combined-status API documents that permission when permissions are explicit. That was not confirmed against a live token.
 - CodeRabbit's app slug in the sample is `coderabbitai`. Confirm it against a check run in your repository.

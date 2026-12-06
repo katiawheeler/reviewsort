@@ -17,6 +17,7 @@ describe("artifact listing", () => {
                   name: "botfault-record",
                   created_at: "2026-12-01T00:00:00Z",
                   expired: false,
+                  size_in_bytes: 120,
                   workflow_run: { head_sha: "abc", head_repository_id: 7 },
                 })),
               },
@@ -34,5 +35,6 @@ describe("artifact listing", () => {
     expect(artifacts).toHaveLength(101);
     expect(artifacts[0]?.headRepositoryId).toBe(7);
     expect(artifacts[0]?.headSha).toBe("abc");
+    expect(artifacts[0]?.sizeInBytes).toBe(120);
   });
 });

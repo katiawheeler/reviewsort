@@ -56,6 +56,9 @@ export class FakeGitHub implements GitHub {
   reviews: ReviewRecord[] = [];
   artifacts: ArtifactInfo[] = [];
   artifactBodies = new Map<number, Buffer>();
+  commitMessage = "";
+  /** When set, getCommit rejects and the run treats trailers as empty. */
+  commitError: string | null = null;
 
   writes(): string[] {
     return this.calls.filter((call) => WRITES.has(call));
@@ -88,6 +91,12 @@ export class FakeGitHub implements GitHub {
   async getFile(path: string, ref: string): Promise<string | null> {
     this.calls.push(`getFile:${path}:${ref}`);
     return this.files.get(`${path}@${ref}`) ?? this.files.get(path) ?? null;
+  }
+
+  async getCommit(): Promise<string> {
+    this.calls.push("getCommit");
+    if (this.commitError) throw new Error(this.commitError);
+    return this.commitMessage;
   }
 
   async listChecks(): Promise<CheckInfo[]> {

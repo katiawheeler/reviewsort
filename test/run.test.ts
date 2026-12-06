@@ -30,7 +30,6 @@ async function run(github: FakeGitHub, extra: Partial<Parameters<typeof runRevie
     configPath: ".github/reviewsort.yml",
     actorLogin: "octocat",
     workflowName: "review-routing",
-    jobName: "route",
     commentAuthor: "github-actions[bot]",
     botfaultRecordText: "",
     artifactFallback: false,
@@ -226,51 +225,67 @@ describe("sticky comment author", () => {
 });
 
 describe("botfault artifacts", () => {
-  it("keeps a stale record when newer artifacts for other pull requests exist", async () => {
+  it("downloads only this head and keeps the newest fresh record", async () => {
     const github = new FakeGitHub();
     github.files.set(`.github/reviewsort.yml@${BASE}`, configText);
-    const stale = JSON.stringify({
-      schema: "botfault/v1",
-      pr: 412,
-      head_sha: "1111111111111111111111111111111111111111",
-      cause: "code_bug",
-      confidence: 0.9,
-      history: { handbacks_used: 1, reruns_used: 0 },
-    });
     github.artifacts.push({
       id: 1,
       name: "botfault-record",
       createdAt: "2026-12-01T00:00:00Z",
       expired: false,
-      headSha: "1111111111111111111111111111111111111111",
+      headSha: HEAD,
       headRepositoryId: 1,
+      sizeInBytes: 200,
     });
-    github.artifactBodies.set(1, await archiverZip({ "botfault-record-pr-412.json": stale }));
+    github.artifactBodies.set(
+      1,
+      await archiverZip({
+        "botfault-record-pr-412.json": JSON.stringify({
+          schema: "botfault/v1",
+          pr: 412,
+          head_sha: HEAD,
+          cause: "unknown",
+          confidence: 0.4,
+        }),
+      }),
+    );
+    github.artifacts.push({
+      id: 2,
+      name: "botfault-record",
+      createdAt: "2026-12-06T00:00:00Z",
+      expired: false,
+      headSha: HEAD,
+      headRepositoryId: 1,
+      sizeInBytes: 200,
+    });
+    github.artifactBodies.set(
+      2,
+      await archiverZip({
+        "botfault-record-pr-412.json": JSON.stringify({
+          schema: "botfault/v1",
+          pr: 412,
+          head_sha: HEAD,
+          cause: "flaky",
+          confidence: 0.9,
+        }),
+      }),
+    );
     for (let index = 0; index < 12; index += 1) {
-      const id = 100 + index;
       github.artifacts.push({
-        id,
+        id: 100 + index,
         name: "botfault-record",
-        createdAt: `2026-12-05T00:00:${String(index).padStart(2, "0")}Z`,
+        createdAt: `2026-12-07T00:00:${String(index).padStart(2, "0")}Z`,
         expired: false,
         headSha: "2222222222222222222222222222222222222222",
         headRepositoryId: 1,
+        sizeInBytes: 200,
       });
-      github.artifactBodies.set(
-        id,
-        await archiverZip({
-          [`botfault-record-pr-${500 + index}.json`]: JSON.stringify({
-            schema: "botfault/v1",
-            pr: 500 + index,
-            head_sha: "2222222222222222222222222222222222222222",
-            cause: "flaky",
-          }),
-        }),
-      );
     }
     const { result } = await run(github, { artifactFallback: true, modeInput: "shadow" });
-    expect(github.calls.some((call) => call === "listArtifacts:botfault-record")).toBe(true);
-    expect(result.outputs.lane).toBe("human");
+    const record = JSON.parse(result.outputs.record) as { botfault: { cause: string; fresh: boolean } };
+    expect(record.botfault.cause).toBe("flaky");
+    expect(record.botfault.fresh).toBe(true);
+    expect(github.calls.filter((call) => call === "downloadArtifact")).toHaveLength(1);
   });
 
   it("ignores a botfault artifact uploaded from another repository", async () => {
@@ -312,7 +327,8 @@ describe("botfault artifacts", () => {
       }),
     );
     const { result } = await run(github, { artifactFallback: true, modeInput: "shadow" });
-    expect(result.outputs.lane).toBe("auto_eligible");
+    expect(result.outputs.lane).toBe("light");
+    expect(github.calls).not.toContain("downloadArtifact");
   });
 
   it("treats an artifact for this commit with no record as stale", async () => {
@@ -328,6 +344,77 @@ describe("botfault artifacts", () => {
     });
     github.artifactBodies.set(4, await archiverZip({ "botfault-record-pr-9.json": JSON.stringify({ schema: "botfault/v1", pr: 9, head_sha: HEAD, cause: "flaky" }) }));
     const { result } = await run(github, { artifactFallback: true });
+    expect(result.outputs.lane).toBe("human");
+  });
+
+  it("treats a failed artifact read as stale on an agent pull request", async () => {
+    const github = new FakeGitHub();
+    github.files.set(`.github/reviewsort.yml@${BASE}`, configText);
+    github.pull.headRef = "claude/fix";
+    github.artifacts.push({
+      id: 8,
+      name: "botfault-record",
+      createdAt: "2026-12-06T00:00:00Z",
+      expired: false,
+      headSha: HEAD,
+      headRepositoryId: 1,
+      sizeInBytes: 100,
+    });
+    const { result } = await run(github, { artifactFallback: true });
+    expect(result.outputs.lane).toBe("human");
+    expect(result.warnings.some((warning) => warning.includes("artifact lookup failed"))).toBe(true);
+  });
+
+  it("warns and continues when an artifact read fails on a human pull request", async () => {
+    const github = new FakeGitHub();
+    github.files.set(`.github/reviewsort.yml@${BASE}`, configText);
+    github.artifacts.push({
+      id: 9,
+      name: "botfault-record",
+      createdAt: "2026-12-06T00:00:00Z",
+      expired: false,
+      headSha: HEAD,
+      headRepositoryId: 1,
+      sizeInBytes: 100,
+    });
+    const { result } = await run(github, { artifactFallback: true });
+    expect(result.outputs.lane).toBe("light");
+    expect(result.warnings.some((warning) => warning.includes("artifact lookup failed"))).toBe(true);
+  });
+
+  it("treats unreadable artifact JSON as stale on an agent pull request", async () => {
+    const github = new FakeGitHub();
+    github.files.set(`.github/reviewsort.yml@${BASE}`, configText);
+    github.pull.headRef = "claude/fix";
+    github.artifacts.push({
+      id: 11,
+      name: "botfault-record",
+      createdAt: "2026-12-06T00:00:00Z",
+      expired: false,
+      headSha: HEAD,
+      headRepositoryId: 1,
+      sizeInBytes: 40,
+    });
+    github.artifactBodies.set(11, await archiverZip({ "botfault-record-pr-412.json": "{" }));
+    const { result } = await run(github, { artifactFallback: true });
+    expect(result.outputs.lane).toBe("human");
+  });
+
+  it("does not download an artifact larger than 4 MiB", async () => {
+    const github = new FakeGitHub();
+    github.files.set(`.github/reviewsort.yml@${BASE}`, configText);
+    github.pull.headRef = "claude/fix";
+    github.artifacts.push({
+      id: 10,
+      name: "botfault-record",
+      createdAt: "2026-12-06T00:00:00Z",
+      expired: false,
+      headSha: HEAD,
+      headRepositoryId: 1,
+      sizeInBytes: 5 * 1024 * 1024,
+    });
+    const { result } = await run(github, { artifactFallback: true });
+    expect(github.calls).not.toContain("downloadArtifact");
     expect(result.outputs.lane).toBe("human");
   });
 });
@@ -355,17 +442,100 @@ describe("reviewer exclusion", () => {
     const record = JSON.parse(result.outputs.record) as { actions: { reviewers_requested: string[] } };
     expect(record.actions.reviewers_requested).toContain("@katiawheeler");
   });
+
+  it("reads the head commit the same way for every trigger", async () => {
+    const message = "fix\n\nCo-authored-by: Katia Wheeler <katiawheeler@users.noreply.github.com>";
+    const events: { eventName: string; payload: unknown }[] = [
+      {
+        eventName: "workflow_run",
+        payload: {
+          action: "completed",
+          workflow_run: {
+            head_sha: HEAD,
+            pull_requests: [{ number: 412 }],
+            head_commit: { message: "docs: no trailer" },
+          },
+        },
+      },
+      {
+        eventName: "check_suite",
+        payload: {
+          action: "completed",
+          check_suite: {
+            head_sha: HEAD,
+            pull_requests: [{ number: 412 }],
+            head_commit: { message: "docs: no trailer" },
+          },
+        },
+      },
+      {
+        eventName: "pull_request",
+        payload: {
+          action: "ready_for_review",
+          pull_request: { number: 412, head: { sha: HEAD, ref: "copilot/fix" } },
+        },
+      },
+    ];
+    for (const event of events) {
+      const github = new FakeGitHub();
+      github.files.set(`.github/reviewsort.yml@${BASE}`, configText);
+      github.files.set(`.github/CODEOWNERS@${BASE}`, "* @katiawheeler\n");
+      github.pull.headRef = "copilot/fix";
+      github.pull.userLogin = "copilot-swe-agent[bot]";
+      github.pull.userType = "Bot";
+      github.commitMessage = message;
+      const { result } = await run(github, { ...event, modeInput: "live" });
+      const record = JSON.parse(result.outputs.record) as { actions: { reviewers_requested: string[] } };
+      expect(record.actions.reviewers_requested, event.eventName).not.toContain("@katiawheeler");
+      expect(github.calls, event.eventName).toContain("getCommit");
+    }
+  });
+
+  it("does not use the payload trailer when the commit read fails", async () => {
+    const github = new FakeGitHub();
+    github.files.set(`.github/reviewsort.yml@${BASE}`, configText);
+    github.files.set(`.github/CODEOWNERS@${BASE}`, "* @katiawheeler\n");
+    github.pull.headRef = "copilot/fix";
+    github.pull.userLogin = "copilot-swe-agent[bot]";
+    github.pull.userType = "Bot";
+    github.commitError = "unavailable";
+    const { result } = await run(github, {
+      modeInput: "live",
+      payload: {
+        action: "completed",
+        workflow_run: {
+          head_sha: HEAD,
+          pull_requests: [{ number: 412 }],
+          head_commit: {
+            message: "fix\n\nCo-authored-by: Katia Wheeler <katiawheeler@users.noreply.github.com>",
+          },
+        },
+      },
+    });
+    const record = JSON.parse(result.outputs.record) as { actions: { reviewers_requested: string[] } };
+    expect(record.actions.reviewers_requested).toContain("@katiawheeler");
+    expect(result.warnings.some((warning) => warning.includes("Could not read head commit"))).toBe(true);
+  });
 });
 
 describe("own workflow check", () => {
-  it("ignores a pending check named the job", async () => {
+  it("ignores a pending check named the workflow and not a job id", async () => {
     const github = new FakeGitHub();
     github.files.set(`.github/reviewsort.yml@${BASE}`, configText);
     github.checks = [
       { name: "CI", status: "completed", conclusion: "success" },
       { name: "route", status: "in_progress", conclusion: null },
     ];
-    const { result } = await run(github, { jobName: "route" });
+    const pendingJob = await run(github);
+    expect(pendingJob.result.outputs.hold).toBe("true");
+
+    const named = new FakeGitHub();
+    named.files.set(`.github/reviewsort.yml@${BASE}`, configText);
+    named.checks = [
+      { name: "CI", status: "completed", conclusion: "success" },
+      { name: "review-routing", status: "in_progress", conclusion: null },
+    ];
+    const { result } = await run(named);
     expect(result.outputs.hold).toBe("false");
     expect(result.outputs.lane).toBe("light");
   });

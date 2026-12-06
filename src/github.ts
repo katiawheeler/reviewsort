@@ -61,6 +61,8 @@ export interface ArtifactInfo {
   headSha: string;
   /** Head repository of that workflow run. Fork uploads are not the base repo. */
   headRepositoryId: number | null;
+  /** Bytes on the artifact listing. Missing means the zip parser still caps the body. */
+  sizeInBytes?: number | null;
 }
 
 export interface GitHub {
@@ -72,6 +74,8 @@ export interface GitHub {
   getFile(path: string, ref: string): Promise<string | null>;
   listChecks(sha: string): Promise<CheckInfo[]>;
   listStatuses(sha: string): Promise<StatusInfo[]>;
+  /** Commit message for this SHA. The same call for every trigger. */
+  getCommit(sha: string): Promise<string>;
   /** Artifacts with this exact name, newest page first is not required. */
   listArtifacts(name: string): Promise<ArtifactInfo[]>;
   downloadArtifact(id: number): Promise<Buffer>;

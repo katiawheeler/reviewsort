@@ -311,7 +311,8 @@ export function evaluate(input: EvaluationInput): Decision {
     note("checks:required", checkFloor.required.length > 0);
   }
 
-  if (!input.agent && laneRank(lane) < laneRank(input.config.lanes.defaultLane)) {
+  // Floor for every author, before max_lane. An agent cannot land looser than a human.
+  if (laneRank(lane) < laneRank(input.config.lanes.defaultLane)) {
     raise(input.config.lanes.defaultLane);
     note("default:lane", true, input.config.lanes.defaultLane);
     reasons.push(

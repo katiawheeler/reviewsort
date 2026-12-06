@@ -46,7 +46,7 @@ function run(fixture: DecisionFixture) {
 }
 
 describe("decision fixtures", () => {
-  it("has at least 30 recorded-payload cases", () => {
+  it("has at least 30 decision cases", () => {
     expect(fixtures.length).toBeGreaterThanOrEqual(30);
   });
 
@@ -64,7 +64,7 @@ describe("decision fixtures", () => {
     }
   });
 
-  it("evaluates a recorded pulls.listFiles and checks payload", () => {
+  it("evaluates an example pulls.listFiles and checks payload", () => {
     const files = JSON.parse(readFileSync("test/fixtures/payloads/list-files.json", "utf8")) as {
       filename: string;
       status: string;
@@ -73,10 +73,10 @@ describe("decision fixtures", () => {
       patch?: string;
     }[];
     const checks = JSON.parse(readFileSync("test/fixtures/payloads/check-runs.json", "utf8")) as {
-      check_runs: { name: string; status: string; conclusion: string }[];
+      check_runs: { name: string; status: string; conclusion: string; app?: { slug?: string } }[];
     };
     const decision = run({
-      name: "recorded",
+      name: "example payload",
       files: files.map((file) => ({
         filename: file.filename,
         status: file.status,
@@ -84,10 +84,15 @@ describe("decision fixtures", () => {
         deletions: file.deletions,
         patch: file.patch ?? null,
       })),
-      checks: checks.check_runs,
+      checks: checks.check_runs.map((check) => ({
+        name: check.name,
+        status: check.status,
+        conclusion: check.conclusion,
+        app: check.app?.slug ?? null,
+      })),
       author: "octocat",
       branch: "feature/docs",
-      expect: { lane: "auto_eligible", hold: false, reasonIncludes: [] },
+      expect: { lane: "light", hold: false, reasonIncludes: [] },
     });
     expect(decision.kind).toBe("lane");
     if (decision.kind === "lane") expect(decision.lane).toBe("light");
@@ -112,13 +117,15 @@ describe("audit sample", () => {
       }
     }
     expect(sampled).not.toBe("");
-    const base = run(fixtures.find((fixture) => fixture.name.startsWith("claude-code opted"))!);
+    const optedIn = fixtures.find((fixture) => fixture.name.startsWith("opted-in agent"))!;
+    const base = run(optedIn);
     expect(base.kind).toBe("lane");
-    if (base.kind === "lane") expect(base.lane).toBe("auto_eligible");
+    if (base.kind === "lane") expect(base.lane).toBe("light");
     const configCopy = parseConfig(readFileSync(".github/reviewsort.yml", "utf8"));
     configCopy.audit.sampleRate = 1;
+    configCopy.lanes.defaultLane = "auto_eligible";
     const decision = evaluate({
-      ...inputFor(fixtures.find((fixture) => fixture.name.startsWith("claude-code opted"))!),
+      ...inputFor(optedIn),
       config: configCopy,
       headSha: sampled,
     });
@@ -127,6 +134,63 @@ describe("audit sample", () => {
     expect(decision.lane).toBe("light");
     expect(decision.auditSampled).toBe(true);
     expect(decision.reasons.join("\n")).toContain("audit sample");
+  });
+});
+
+describe("trace", () => {
+  it("records identity once", () => {
+    const known = run(fixtures.find((fixture) => fixture.name.startsWith("four line"))!);
+    const unknown = run(fixtures.find((fixture) => fixture.name.startsWith("unknown identity"))!);
+    expect(known.trace.filter((entry) => entry.rule === "identity:unknown")).toEqual([
+      { rule: "identity:unknown", matched: false },
+    ]);
+    expect(unknown.trace.filter((entry) => entry.rule === "identity:unknown")).toEqual([
+      { rule: "identity:unknown", matched: true, raises_to: "human" },
+    ]);
+  });
+});
+
+describe("default floor and max lane", () => {
+  function withDefault(lane: "auto_eligible" | "light") {
+    const copy = parseConfig(readFileSync(".github/reviewsort.yml", "utf8"));
+    copy.audit.sampleRate = 0;
+    copy.lanes.defaultLane = lane;
+    return copy;
+  }
+
+  it("reaches auto-eligible only when the default is auto-eligible too", () => {
+    const fixture = fixtures.find((item) => item.name.startsWith("opted-in agent"))!;
+    const decision = evaluate({ ...inputFor(fixture), config: withDefault("auto_eligible") });
+    expect(decision.kind === "lane" && decision.lane).toBe("auto_eligible");
+  });
+
+  it("raises one hand-back from auto-eligible to light when the default allows auto", () => {
+    const fixture = fixtures.find((item) => item.name.startsWith("opted-in agent"))!;
+    const decision = evaluate({
+      ...inputFor(fixture),
+      config: withDefault("auto_eligible"),
+      botfault: {
+        cause: "code_bug",
+        confidence: 0.9,
+        handbacksUsed: 1,
+        rerunsUsed: 0,
+        headSha: HEAD,
+        fresh: true,
+        source: "step_output",
+      },
+    });
+    expect(decision.kind).toBe("lane");
+    if (decision.kind !== "lane") return;
+    expect(decision.laneWithoutStruggleBump).toBe("auto_eligible");
+    expect(decision.lane).toBe("light");
+    expect(decision.reasons.join("\n")).toContain("one botfault hand-back");
+  });
+
+  it("raises copilot to light when the default is auto-eligible", () => {
+    const fixture = fixtures.find((item) => item.name.startsWith("copilot on a small"))!;
+    const decision = evaluate({ ...inputFor(fixture), config: withDefault("auto_eligible") });
+    expect(decision.kind === "lane" && decision.lane).toBe("light");
+    expect(decision.reasons.join("\n")).toContain("limited to light");
   });
 });
 

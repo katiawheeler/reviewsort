@@ -4,6 +4,20 @@ const LOCAL = 0x04034b50;
 const CENTRAL = 0x02014b50;
 const EOCD = 0x06054b50;
 
+/** Inflated JSON cap. A larger expansion is rejected before it is allocated. */
+export const MAX_JSON_BYTES = 1 << 20;
+/** Compressed entry cap, and the largest artifact body we will inflate. */
+export const MAX_ENTRY_BYTES = 2 << 20;
+/** Whole zip cap. Artifact listings above this are not downloaded. */
+export const MAX_ZIP_BYTES = 4 << 20;
+
+export class ZipRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ZipRejectedError";
+  }
+}
+
 /**
  * JSON files in a zip, using the central directory for sizes.
  * @actions/artifact (archiver) sets general-purpose bit 3 and writes 0 in the
@@ -11,6 +25,7 @@ const EOCD = 0x06054b50;
  * A zip with only local headers still works when those headers carry sizes.
  */
 export function readJsonFilesFromZip(buffer: Buffer): string[] {
+  if (buffer.length > MAX_ZIP_BYTES) throw new ZipRejectedError("zip is larger than 4 MiB");
   const eocd = findEocd(buffer);
   if (eocd < 0) return readLocalHeaders(buffer);
   const total = buffer.readUInt16LE(eocd + 10);
@@ -50,6 +65,7 @@ function findEocd(buffer: Buffer): number {
 
 function readLocal(buffer: Buffer, localOffset: number, method: number, compressed: number): string | null {
   if (compressed === 0xffffffff || localOffset < 0 || localOffset + 30 > buffer.length) return null;
+  if (compressed > MAX_ENTRY_BYTES) throw new ZipRejectedError("compressed zip entry is larger than 2 MiB");
   if (buffer.readUInt32LE(localOffset) !== LOCAL) return null;
   const nameLength = buffer.readUInt16LE(localOffset + 26);
   const extraLength = buffer.readUInt16LE(localOffset + 28);
@@ -85,11 +101,24 @@ function readLocalHeaders(buffer: Buffer): string[] {
 }
 
 function decode(payload: Buffer, method: number): string | null {
+  if (method === 0) {
+    if (payload.length > MAX_JSON_BYTES) throw new ZipRejectedError("zip entry is larger than 1 MiB");
+    return payload.toString("utf8");
+  }
+  if (method !== 8) return null;
+  if (payload.length > MAX_ENTRY_BYTES) throw new ZipRejectedError("compressed zip entry is larger than 2 MiB");
   try {
-    if (method === 0) return payload.toString("utf8");
-    if (method === 8) return inflateRawSync(payload).toString("utf8");
-  } catch {
+    return inflateRawSync(payload, { maxOutputLength: MAX_JSON_BYTES }).toString("utf8");
+  } catch (error) {
+    if (isTooLarge(error)) throw new ZipRejectedError("zip entry expands past 1 MiB");
     return null;
   }
-  return null;
+}
+
+function isTooLarge(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? String(error.code) : "";
+  if (code === "ERR_BUFFER_TOO_LARGE") return true;
+  const message = error instanceof Error ? error.message : "";
+  return /maxOutputLength|too large/i.test(message);
 }
