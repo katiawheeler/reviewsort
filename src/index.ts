@@ -13,7 +13,9 @@ async function main(): Promise<void> {
     core.setFailed("github-token is required");
     return;
   }
-  const client = ActionGitHub.create(token, github.context.repo.owner, github.context.repo.repo);
+  const repository = github.context.payload.repository;
+  const repositoryId = repository && typeof repository.id === "number" ? repository.id : null;
+  const client = ActionGitHub.create(token, github.context.repo.owner, github.context.repo.repo, repositoryId);
   const result = await runReviewsort({
     eventName: github.context.eventName,
     payload: github.context.payload,
@@ -21,6 +23,8 @@ async function main(): Promise<void> {
     configPath: core.getInput("config") || ".github/reviewsort.yml",
     actorLogin: process.env.GITHUB_ACTOR ?? null,
     workflowName: process.env.GITHUB_WORKFLOW ?? null,
+    jobName: process.env.GITHUB_JOB ?? null,
+    commentAuthor: core.getInput("comment-author"),
     botfaultRecordText: core.getInput("botfault-record"),
     artifactFallback: parseBool(core.getInput("botfault-artifact-fallback"), true),
     github: client,

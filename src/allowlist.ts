@@ -31,10 +31,11 @@ export class AllowlistError extends Error {
 type Rest = Record<string, Record<string, (...args: never[]) => unknown>>;
 
 /**
- * Wrap an Octokit-like client so only the reviewsort read and write calls exist.
- * Merge, review creation, and git writes are absent and throw.
+ * Wrap an Octokit client so only `rest` exists, and only the reviewsort calls
+ * on it. `request`, `graphql`, `paginate`, and every other property throw.
+ * Merge, review creation, and git writes throw.
  */
-export function allowlistOctokit<T extends { rest: Rest }>(client: T): T {
+export function allowlistOctokit<T extends { rest: Rest }>(client: T): { rest: Rest } {
   const rest = new Proxy({} as Rest, {
     get(_target, group: string | symbol) {
       if (typeof group !== "string") return undefined;
@@ -61,5 +62,13 @@ export function allowlistOctokit<T extends { rest: Rest }>(client: T): T {
       );
     },
   });
-  return { ...client, rest };
+  const exposed = { rest };
+  return new Proxy(exposed, {
+    get(target, prop, receiver) {
+      if (prop === "rest") return Reflect.get(target, prop, receiver);
+      if (prop === "then") return undefined;
+      if (typeof prop === "symbol") return Reflect.get(target, prop, receiver);
+      throw new AllowlistError(String(prop));
+    },
+  });
 }

@@ -14,7 +14,7 @@ inputs:
     required: false
     default: ""
   github-token:
-    description: Token with contents:read, pull-requests:write, issues:write, checks:read, and actions:read. Defaults to the workflow token.
+    description: Token with contents:read, pull-requests:write, issues:write, checks:read, statuses:read, and actions:read. Defaults to the workflow token.
     required: false
     default: ${{ github.token }}
   botfault-record:
@@ -25,6 +25,10 @@ inputs:
     description: When botfault-record is empty, look for a botfault-record artifact for this pull request.
     required: false
     default: "true"
+  comment-author:
+    description: Login that owns the sticky comment. Only a comment from this login is updated. Defaults to github-actions[bot].
+    required: false
+    default: "github-actions[bot]"
 outputs:
   lane:
     description: auto_eligible, light, human, hold, no_decision, or skipped.
@@ -33,5 +37,5 @@ outputs:
   hold:
     description: "true when nobody should be requested because the pull request is not ready."
 runs:
-  using: node20
+  using: node24
   main: dist/index.js

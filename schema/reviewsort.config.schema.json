@@ -163,7 +163,18 @@
       "additionalProperties": false,
       "properties": {
         "max_lane": { "$ref": "#/$defs/lane" },
-        "require_checks": { "type": "array", "items": { "type": "string" } },
+        "require_checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "app"],
+            "properties": {
+              "name": { "type": "string" },
+              "app": { "type": "string", "description": "GitHub App slug that posted the check." }
+            }
+          }
+        },
         "exclude_requester_from_reviewers": { "type": "boolean" }
       }
     }

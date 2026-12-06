@@ -15,19 +15,22 @@ export type Octokit = ReturnType<typeof getOctokit>;
 
 const FILE_CAP = 3000;
 
+type AllowedClient = { rest: Octokit["rest"] };
+
 export class ActionGitHub implements GitHub {
   constructor(
-    private readonly octokit: Octokit,
+    private readonly octokit: AllowedClient,
     private readonly owner: string,
     private readonly name: string,
+    private readonly repositoryId: number | null,
   ) {}
 
-  static create(token: string, owner: string, repo: string): ActionGitHub {
-    return new ActionGitHub(allowlistOctokit(getOctokit(token)), owner, repo);
+  static create(token: string, owner: string, repo: string, repositoryId: number | null): ActionGitHub {
+    return new ActionGitHub(allowlistOctokit(getOctokit(token)) as AllowedClient, owner, repo, repositoryId);
   }
 
-  repo(): { owner: string; repo: string } {
-    return { owner: this.owner, repo: this.name };
+  repo(): { owner: string; repo: string; id: number | null } {
+    return { owner: this.owner, repo: this.name, id: this.repositoryId };
   }
 
   async getPullRequest(number: number): Promise<PullRequestDetails> {
@@ -137,6 +140,7 @@ export class ActionGitHub implements GitHub {
       name: check.name,
       status: check.status,
       conclusion: check.conclusion,
+      app: check.app?.slug ?? null,
     }));
   }
 
@@ -153,18 +157,30 @@ export class ActionGitHub implements GitHub {
     }));
   }
 
-  async listArtifacts(): Promise<ArtifactInfo[]> {
-    const response = await this.octokit.rest.actions.listArtifactsForRepo({
-      owner: this.owner,
-      repo: this.name,
-      per_page: 100,
-    });
-    return response.data.artifacts.map((artifact) => ({
-      id: artifact.id,
-      name: artifact.name,
-      createdAt: artifact.created_at ?? "",
-      expired: Boolean(artifact.expired),
-    }));
+  async listArtifacts(name: string): Promise<ArtifactInfo[]> {
+    const items: ArtifactInfo[] = [];
+    for (let page = 1; page <= 20; page += 1) {
+      const response = await this.octokit.rest.actions.listArtifactsForRepo({
+        owner: this.owner,
+        repo: this.name,
+        name,
+        per_page: 100,
+        page,
+      });
+      for (const artifact of response.data.artifacts) {
+        const run = artifact.workflow_run;
+        items.push({
+          id: artifact.id,
+          name: artifact.name,
+          createdAt: artifact.created_at ?? "",
+          expired: Boolean(artifact.expired),
+          headSha: run?.head_sha ?? "",
+          headRepositoryId: run?.head_repository_id ?? null,
+        });
+      }
+      if (response.data.artifacts.length < 100) break;
+    }
+    return items;
   }
 
   async downloadArtifact(id: number): Promise<Buffer> {

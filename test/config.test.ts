@@ -25,9 +25,11 @@ describe("config", () => {
   });
 
   it("inherits a named agent's unset max lane from default", () => {
-    const config = parseConfig("version: 1\nagents:\n  default:\n    max_lane: human\n  claude-code:\n    require_checks: [coderabbit]\n");
+    const config = parseConfig(
+      "version: 1\nagents:\n  default:\n    max_lane: human\n  claude-code:\n    require_checks:\n      - name: coderabbit\n        app: coderabbitai\n",
+    );
     expect(config.agents["claude-code"]?.maxLane).toBe("human");
-    expect(config.agents["claude-code"]?.requireChecks).toEqual(["coderabbit"]);
+    expect(config.agents["claude-code"]?.requireChecks).toEqual([{ name: "coderabbit", app: "coderabbitai" }]);
   });
 
   it("reads a botfault detect block without requiring the rest of that file", () => {

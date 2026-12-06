@@ -24,11 +24,12 @@ export function renderSticky(input: {
   history: HistoryDecision[];
   keepHistory: boolean;
 }): string {
-  const headline = input.decision.hold
-    ? "HOLD"
-    : input.decision.noDecision
-      ? "NO DECISION"
-      : laneLabel(input.decision.lane ?? "human");
+  const headline =
+    input.decision.kind === "hold"
+      ? "HOLD"
+      : input.decision.kind === "no_decision"
+        ? "NO DECISION"
+        : laneLabel(input.decision.lane);
   const bits = [
     input.agentName ? `agent: ${input.agentName}` : "human author",
     `CI ${input.decision.ciState}`,
@@ -41,7 +42,7 @@ export function renderSticky(input: {
     "Why",
     ...input.decision.reasons.map((reason) => `- ${reason}`),
   ];
-  if (input.decision.hold || input.decision.noDecision || input.decision.lane === "auto_eligible") {
+  if (input.decision.kind !== "lane" || input.decision.lane === "auto_eligible") {
     lines.push("", "Asked: nobody");
   } else if (input.reviewers.length === 0) {
     lines.push("", "Asked: nobody yet");
@@ -55,7 +56,7 @@ export function renderSticky(input: {
     `Policy: ${input.policyPath} @ ${shortSha(input.policyRef)}   mode: ${input.mode}`,
     `Decision is for head ${shortSha(input.headSha)} only. A new push re-decides.`,
   );
-  if (input.decision.lane && input.decision.laneWithoutStruggleBump && input.decision.lane !== input.decision.laneWithoutStruggleBump) {
+  if (input.decision.kind === "lane" && input.decision.lane !== input.decision.laneWithoutStruggleBump) {
     lines.push(
       `Without the struggle bump the lane would be ${laneProse(input.decision.laneWithoutStruggleBump)}.`,
     );
@@ -97,9 +98,9 @@ export function appendHistory(existing: readonly HistoryDecision[], sha: string,
 }
 
 export function historyLane(decision: Decision): string {
-  if (decision.hold) return "hold";
-  if (decision.noDecision) return "no_decision";
-  return decision.lane ?? "human";
+  if (decision.kind === "hold") return "hold";
+  if (decision.kind === "no_decision") return "no_decision";
+  return decision.lane;
 }
 
 function historyMarker(decisions: readonly HistoryDecision[]): string {

@@ -14,7 +14,7 @@ import type { GitHub, IssueComment, PullRequestDetails } from "./github.js";
 import type { Lane } from "./lanes.js";
 import { renderSummary, sha256Text, type ReviewsortRecord } from "./record.js";
 import { chooseReviewers } from "./reviewers.js";
-import { readJsonFromZip } from "./zip.js";
+import { readJsonFilesFromZip } from "./zip.js";
 
 const CODEOWNERS_PATHS = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
 const LABEL_COLORS: Record<string, { color: string; description: string }> = {
@@ -31,6 +31,9 @@ export interface RunOptions {
   configPath: string;
   actorLogin: string | null;
   workflowName: string | null;
+  jobName: string | null;
+  /** Login that owns the sticky comment. Defaults to github-actions[bot]. */
+  commentAuthor?: string;
   botfaultRecordText: string;
   artifactFallback: boolean;
   github: GitHub;
@@ -158,13 +161,17 @@ async function routePullRequest(
   }
 
   const identity = await loadIdentity(options, loaded.config, pull.baseSha, warn);
+  const active = identity.config;
   const files = await options.github.listFiles(number);
   const checks = await options.github.listChecks(headSha);
   const statuses = await options.github.listStatuses(headSha);
   const codeowners = await loadCodeowners(options, pull.baseSha);
-  const botfault = await loadBotfault(options, pull, loaded.config, warn);
-  const ignoreChecks = [...loaded.config.ci.ignoreChecks];
-  if (loaded.config.ci.ignoreOwnWorkflow && options.workflowName) ignoreChecks.push(options.workflowName);
+  const botfault = await loadBotfault(options, pull, active, warn);
+  const ignoreChecks = [...active.ci.ignoreChecks];
+  if (active.ci.ignoreOwnWorkflow) {
+    if (options.workflowName) ignoreChecks.push(options.workflowName);
+    if (options.jobName) ignoreChecks.push(options.jobName);
+  }
 
   const agent = identity.detect
     ? detectAgent(
@@ -179,7 +186,7 @@ async function routePullRequest(
     : null;
 
   const evaluation: EvaluationInput = {
-    config: loaded.config,
+    config: active,
     configPath: options.configPath,
     headSha,
     draft: pull.draft,
@@ -206,16 +213,16 @@ async function routePullRequest(
     ];
   }
 
-  const exclude = excludeLogins(loaded.config, pull, agent?.name ?? null);
+  const exclude = excludeLogins(active, pull, agent?.name ?? null, commitMessagesFromPayload(options.payload));
   const reviews = await options.github.listReviews(number);
   const alreadyReviewed = reviews
     .filter((review) => sameSha(review.commitId, headSha) && review.userLogin)
     .map((review) => review.userLogin);
   const choice = chooseReviewers({
-    config: loaded.config,
-    lane: decision.lane,
-    hold: decision.hold,
-    noDecision: decision.noDecision,
+    config: active,
+    lane: decision.kind === "lane" ? decision.lane : null,
+    hold: decision.kind === "hold",
+    noDecision: decision.kind === "no_decision",
     paths: files.files.map((file) => file.filename),
     codeowners: codeowners.text,
     excludeLogins: exclude,
@@ -226,22 +233,22 @@ async function routePullRequest(
   const dryRun = mode !== "live";
   let labeled: string | null = null;
   let requested: string[] = [];
-  const closedOrSkipped = pull.state === "closed" || decision.noDecision;
+  const closedOrSkipped = pull.state === "closed" || decision.kind === "no_decision";
   const size = sizeFromDecision(decision, files.files);
 
   if (!closedOrSkipped) {
     if (mode === "shadow") {
       await upsertComment(options, pull, decision, agent?.name ?? null, size, choice, loaded, mode, false);
     } else if (evaluation.fork) {
-      labeled = loaded.config.lanes.fork;
+      labeled = active.lanes.fork;
       await ensureLabel(options, labeled, "fork");
       await options.github.addLabels(number, [labeled]);
-    } else if (decision.hold || decision.lane === null) {
-      await removeLaneLabels(options, number, loaded.config);
+    } else if (decision.kind === "hold") {
+      await removeLaneLabels(options, number, active);
       await upsertComment(options, pull, decision, agent?.name ?? null, size, choice, loaded, mode, false);
-    } else {
-      labeled = loaded.config.lanes.labels[decision.lane];
-      await removeLaneLabels(options, number, loaded.config, labeled);
+    } else if (decision.kind === "lane") {
+      labeled = active.lanes.labels[decision.lane];
+      await removeLaneLabels(options, number, active, labeled);
       await ensureLabel(options, labeled, decision.lane);
       await options.github.addLabels(number, [labeled]);
       if (choice.reviewers.length > 0 || choice.teams.length > 0) {
@@ -290,7 +297,7 @@ async function routePullRequest(
   });
   await maybeUpload(options, loaded.config, record);
   options.log(
-    `PR #${number} ${record.hold ? "hold" : record.lane ?? "no decision"} (${mode}).`,
+    `PR #${number} ${record.hold ? "hold" : record.no_decision ? "no decision" : record.lane ?? "no decision"} (${mode}).`,
   );
   return record;
 }
@@ -307,7 +314,7 @@ async function upsertComment(
   requested: boolean,
 ): Promise<void> {
   const comments = await options.github.listComments(pull.number);
-  const existing = findSticky(comments, options.actorLogin);
+  const existing = findSticky(comments, stickyAuthor(options));
   const history = loaded.config.audit.keepCommentHistory
     ? appendHistory(existing ? parseHistory(existing.body) : [], pull.headSha, historyLane(decision))
     : [];
@@ -330,13 +337,16 @@ async function upsertComment(
   else await options.github.createComment(pull.number, body);
 }
 
-function findSticky(comments: IssueComment[], actor: string | null): IssueComment | null {
-  const matches = comments.filter((comment) => isSticky(comment.body));
-  const actorHit = actor
-    ? matches.find((comment) => comment.userLogin.toLowerCase() === actor.toLowerCase())
-    : undefined;
-  if (actorHit) return actorHit;
-  return matches.find((comment) => comment.userType === "Bot" || /\[bot\]$/i.test(comment.userLogin)) ?? null;
+function stickyAuthor(options: RunOptions): string {
+  const author = options.commentAuthor?.trim();
+  return author && author.length > 0 ? author : "github-actions[bot]";
+}
+
+function findSticky(comments: IssueComment[], author: string): IssueComment | null {
+  const login = author.toLowerCase();
+  return (
+    comments.find((comment) => comment.userLogin.toLowerCase() === login && isSticky(comment.body)) ?? null
+  );
 }
 
 async function removeLaneLabels(
@@ -393,24 +403,15 @@ async function loadIdentity(
   config: ReviewsortConfig,
   baseSha: string,
   warn: (message: string) => void,
-): Promise<{ detect: DetectConfig | null; source: "botfault" | "local"; unknown: boolean }> {
+): Promise<{ detect: DetectConfig | null; source: "botfault" | "local"; unknown: boolean; config: ReviewsortConfig }> {
   if (config.identity.from === "local") {
-    return { detect: config.identity.detect ?? botfaultDefaultDetect(), source: "local", unknown: false };
+    return { detect: config.identity.detect ?? botfaultDefaultDetect(), source: "local", unknown: false, config };
   }
   try {
     const text = await options.github.getFile(config.identity.botfaultConfig, baseSha);
     if (text) {
       const side = parseBotfaultSideConfig(text);
-      if (config.ci.botfault.budgetsFrom === "botfault") {
-        if (side.maxHandbacks != null) config.ci.botfault.maxHandbacks = side.maxHandbacks;
-        if (side.maxReruns != null) config.ci.botfault.maxReruns = side.maxReruns;
-        if (side.labelPrefix) {
-          config.ci.botfault.labelPrefix = side.labelPrefix.endsWith("/")
-            ? side.labelPrefix
-            : `${side.labelPrefix}/`;
-        }
-      }
-      return { detect: side.detect, source: "botfault", unknown: false };
+      return { detect: side.detect, source: "botfault", unknown: false, config: withBotfaultBudgets(config, side) };
     }
   } catch (error) {
     warn(
@@ -419,9 +420,33 @@ async function loadIdentity(
   }
   if (config.identity.detect) {
     warn(`${config.identity.botfaultConfig} is missing. Using the local detect block.`);
-    return { detect: config.identity.detect, source: "local", unknown: false };
+    return { detect: config.identity.detect, source: "local", unknown: false, config };
   }
-  return { detect: null, source: "botfault", unknown: true };
+  return { detect: null, source: "botfault", unknown: true, config };
+}
+
+function withBotfaultBudgets(
+  config: ReviewsortConfig,
+  side: { maxHandbacks: number | null; maxReruns: number | null; labelPrefix: string | null },
+): ReviewsortConfig {
+  if (config.ci.botfault.budgetsFrom !== "botfault") return config;
+  const prefix = side.labelPrefix
+    ? side.labelPrefix.endsWith("/")
+      ? side.labelPrefix
+      : `${side.labelPrefix}/`
+    : config.ci.botfault.labelPrefix;
+  return {
+    ...config,
+    ci: {
+      ...config.ci,
+      botfault: {
+        ...config.ci.botfault,
+        maxHandbacks: side.maxHandbacks ?? config.ci.botfault.maxHandbacks,
+        maxReruns: side.maxReruns ?? config.ci.botfault.maxReruns,
+        labelPrefix: prefix,
+      },
+    },
+  };
 }
 
 async function loadCodeowners(
@@ -488,42 +513,54 @@ async function loadBotfault(
   return { verdict: null, stale: false };
 }
 
+const BOTFAULT_ARTIFACT = "botfault-record";
+
 async function botfaultFromArtifacts(
   options: RunOptions,
   pullNumber: number,
   headSha: string,
 ): Promise<{ verdict: BotfaultVerdict | null; stale: boolean } | null> {
-  const artifacts = (await options.github.listArtifacts())
-    .filter((artifact) => !artifact.expired && artifact.name.startsWith("botfault-record"))
-    .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-    .slice(0, 8);
+  const repositoryId = options.github.repo().id;
+  const artifacts = (await options.github.listArtifacts(BOTFAULT_ARTIFACT))
+    .filter((artifact) => !artifact.expired && artifact.name === BOTFAULT_ARTIFACT)
+    .filter((artifact) => artifact.headRepositoryId != null && artifact.headRepositoryId === repositoryId)
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   let sawThisPr = false;
+  let expectedMissing = false;
+  let fresh: BotfaultVerdict | null = null;
   for (const artifact of artifacts) {
     const zip = await options.github.downloadArtifact(artifact.id);
-    const json = readJsonFromZip(zip);
-    if (!json) continue;
-    let value: unknown;
-    try {
-      value = JSON.parse(json) as unknown;
-    } catch {
-      continue;
+    const entries = readJsonFilesFromZip(zip);
+    const records = [];
+    for (const json of entries) {
+      let value: unknown;
+      try {
+        value = JSON.parse(json) as unknown;
+      } catch {
+        continue;
+      }
+      if (!isRecord(value) || value.pr !== pullNumber) continue;
+      const parsed = parseBotfaultRecord(value);
+      if (parsed) records.push(parsed);
     }
-    if (!isRecord(value) || value.pr !== pullNumber) continue;
-    const parsed = parseBotfaultRecord(value);
-    if (!parsed) continue;
-    sawThisPr = true;
-    if (sameSha(parsed.headSha, headSha)) {
-      return { verdict: { ...parsed, fresh: true, source: "artifact" }, stale: false };
+    if (records.length === 0 && sameSha(artifact.headSha, headSha)) expectedMissing = true;
+    for (const parsed of records) {
+      sawThisPr = true;
+      if (sameSha(parsed.headSha, headSha)) {
+        fresh = { ...parsed, fresh: true, source: "artifact" };
+      }
     }
   }
-  if (!sawThisPr) return null;
-  return { verdict: null, stale: true };
+  if (fresh) return { verdict: fresh, stale: false };
+  if (sawThisPr || expectedMissing) return { verdict: null, stale: true };
+  return null;
 }
 
 function excludeLogins(
   config: ReviewsortConfig,
   pull: PullRequestDetails,
   agentName: string | null,
+  commitMessages: string[],
 ): string[] {
   const excluded = config.review.exclude.map((handle) => handle.replace(/^@/, ""));
   if (config.review.excludeBots && (pull.userType === "Bot" || /\[bot\]$/i.test(pull.userLogin))) {
@@ -534,7 +571,7 @@ function excludeLogins(
     if (config.review.requesterFrom.includes("assignee")) excluded.push(...pull.assignees);
     if (config.review.requesterFrom.includes("author") && pull.userType !== "Bot") excluded.push(pull.userLogin);
     if (config.review.requesterFrom.includes("coauthor")) {
-      excluded.push(...coauthorLogins(`${pull.body}\n${pull.title}`));
+      excluded.push(...coauthorLogins(commitMessages.join("\n")));
     }
   }
   return excluded;
@@ -654,11 +691,11 @@ function baseRecord(input: {
       : null,
     signals: input.signals ?? [],
     trace: input.trace ?? [],
-    lane: decision?.hold ? "hold" : decision?.lane ?? null,
-    hold: decision?.hold ?? false,
-    no_decision: decision?.noDecision ?? false,
+    lane: decision?.kind === "hold" ? "hold" : decision?.kind === "lane" ? decision.lane : null,
+    hold: decision?.kind === "hold",
+    no_decision: decision?.kind === "no_decision",
     skipped: input.skipped,
-    lane_without_struggle_bump: decision?.laneWithoutStruggleBump ?? null,
+    lane_without_struggle_bump: decision?.kind === "lane" ? decision.laneWithoutStruggleBump : null,
     reasons: input.reasons,
     actions: {
       labeled: input.labeled,

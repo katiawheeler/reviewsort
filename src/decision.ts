@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import type { ReviewsortConfig } from "./config.js";
+import type { RequiredCheck, ReviewsortConfig } from "./config.js";
 import { builtinFloorGlobs } from "./config.js";
 import type { DetectedBy } from "./detect.js";
-import { firstMatch, matchAny } from "./glob.js";
+import { firstMatch, matchAny, matchGlobIgnoreCase } from "./glob.js";
 import { laneProse, laneRank, raiseLane, type Lane } from "./lanes.js";
 
 export interface FileChange {
@@ -18,6 +18,8 @@ export interface CheckRun {
   name: string;
   status: string | null;
   conclusion: string | null;
+  /** GitHub App slug. Required-check matching ignores a check with a different app. */
+  app?: string | null;
 }
 
 export interface CommitStatus {
@@ -76,17 +78,19 @@ export interface TraceEntry {
   raises_to?: Lane;
 }
 
-export interface Decision {
-  hold: boolean;
-  noDecision: boolean;
-  lane: Lane | null;
-  laneWithoutStruggleBump: Lane | null;
+interface DecisionBase {
   reasons: string[];
   trace: TraceEntry[];
   signals: SignalRecord[];
   auditSampled: boolean;
   ciState: "green" | "pending" | "red" | "missing";
 }
+
+/** Hold, a lane, and no-decision cannot be combined. */
+export type Decision =
+  | (DecisionBase & { kind: "hold" })
+  | (DecisionBase & { kind: "no_decision" })
+  | (DecisionBase & { kind: "lane"; lane: Lane; laneWithoutStruggleBump: Lane });
 
 const OK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 
@@ -104,17 +108,7 @@ export function evaluate(input: EvaluationInput): Decision {
   if (!input.configReadable) {
     note("floor:unreadable-config", true, "human");
     reasons.push("The config on the base branch could not be read, so the lane is human.");
-    return finish({
-      hold: false,
-      noDecision: false,
-      lane: "human",
-      laneWithoutStruggleBump: "human",
-      reasons,
-      trace,
-      signals,
-      auditSampled: false,
-      ciState: ciStateOf(input),
-    });
+    return humanLane(input, reasons, trace, signals);
   }
 
   const floors = classifyFloors(input);
@@ -131,17 +125,7 @@ export function evaluate(input: EvaluationInput): Decision {
   if (input.identityUnknown) {
     note("identity:unknown", true, "human");
     reasons.push("Agent identity could not be determined, so the lane is human.");
-    return finish({
-      hold: false,
-      noDecision: false,
-      lane: "human",
-      laneWithoutStruggleBump: "human",
-      reasons,
-      trace,
-      signals,
-      auditSampled: false,
-      ciState: ciStateOf(input),
-    });
+    return humanLane(input, reasons, trace, signals);
   }
   note("identity:unknown", false);
 
@@ -174,85 +158,70 @@ export function evaluate(input: EvaluationInput): Decision {
     reasons.push(
       `botfault cause is ${cause} on a closed pull request, so no review was requested.`,
     );
-    return finish({
-      hold: false,
-      noDecision: true,
-      lane: null,
-      laneWithoutStruggleBump: null,
+    return {
+      kind: "no_decision",
       reasons,
       trace,
       signals,
       auditSampled: false,
       ciState: ciStateOf(input),
-    });
+    };
   }
   note("botfault:closed", false);
-
-  if (input.botfaultStale && input.config.ci.botfault.onStale !== "ignore") {
-    note("botfault:stale", true, input.config.ci.botfault.onStale === "human" ? "human" : undefined);
-    if (input.config.ci.botfault.onStale === "hold" && !hardHuman && floors.sensitive.length === 0) {
-      reasons.push("The botfault record is for a different commit, so nobody was requested.");
-      return finish({
-        hold: true,
-        noDecision: false,
-        lane: null,
-        laneWithoutStruggleBump: null,
-        reasons,
-        trace,
-        signals,
-        auditSampled: false,
-        ciState: ciStateOf(input),
-      });
-    }
-    reasons.push("The botfault record is for a different commit, so the lane is human.");
-    return finish({
-      hold: false,
-      noDecision: false,
-      lane: "human",
-      laneWithoutStruggleBump: "human",
-      reasons,
-      trace,
-      signals,
-      auditSampled: false,
-      ciState: ciStateOf(input),
-    });
-  }
-  note("botfault:stale", input.botfaultStale);
 
   const ci = ciStateOf(input);
   note(ci === "green" ? "ci:green" : "ci:not-green", true);
 
   if (ci !== "green") {
     const held = redDecision(input, floors, hardHuman, reasons, note);
-    return finish({ ...held, trace, signals, ciState: ci, auditSampled: false });
+    if (held.kind === "hold") return holdDecision(reasons, trace, signals, ci);
+    return {
+      kind: "lane",
+      lane: "human",
+      laneWithoutStruggleBump: "human",
+      reasons: held.reasons,
+      trace,
+      signals,
+      auditSampled: false,
+      ciState: ci,
+    };
   }
 
   if (input.draft && !hardHuman && floors.sensitive.length === 0 && !testHuman(floors, input)) {
     note("pr:draft", true);
     reasons.push("This pull request is a draft, so nobody was requested.");
-    return finish({
-      hold: true,
-      noDecision: false,
-      lane: null,
-      laneWithoutStruggleBump: null,
+    return holdDecision(reasons, trace, signals, ci);
+  }
+  note("pr:draft", input.draft);
+
+  // A stale record is unknown once CI is green (human). While CI is red or
+  // pending the hold above keeps the fix loop from paging a person.
+  if (input.botfaultStale && input.config.ci.botfault.onStale !== "ignore") {
+    note("botfault:stale", true, input.config.ci.botfault.onStale === "human" ? "human" : undefined);
+    if (input.config.ci.botfault.onStale === "hold" && !hardHuman && floors.sensitive.length === 0) {
+      reasons.push("The botfault record is for a different commit, so nobody was requested.");
+      return holdDecision(reasons, trace, signals, ci);
+    }
+    reasons.push("The botfault record is for a different commit, so the lane is human.");
+    return {
+      kind: "lane",
+      lane: "human",
+      laneWithoutStruggleBump: "human",
       reasons,
       trace,
       signals,
       auditSampled: false,
       ciState: ci,
-    });
+    };
   }
-  note("pr:draft", input.draft);
+  note("botfault:stale", input.botfaultStale);
 
   let lane: Lane = "auto_eligible";
   const raise = (next: Lane) => {
     lane = raiseLane(lane, next);
   };
 
-  if (hardHuman || floors.sensitive.length > 0 || (floors.sensitive.length > 0 && input.codeownersState !== "ok")) {
-    raise("human");
-  }
-  if (floors.sensitive.length > 0 && input.codeownersState !== "ok") raise("human");
+  if (hardHuman || floors.sensitive.length > 0) raise("human");
 
   if (floors.tests.deleted.length > 0 || floors.tests.skipped.length > 0 || floors.tests.patchUnknown.length > 0) {
     raise(input.config.signals.tests.deletedOrSkipped);
@@ -325,12 +294,12 @@ export function evaluate(input: EvaluationInput): Decision {
     note("dependencies", false);
   }
 
-  const checkFloor = requiredCheckFloor(input, floors.checks);
+  const checkFloor = requiredCheckFloor(input);
   if (checkFloor.missing.length > 0) {
-    raise("human");
-    note("checks:required", true, "human");
+    raise("light");
+    note("checks:required", true, "light");
     reasons.push(
-      `Required check ${checkFloor.missing.join(", ")} is missing on this commit, so the lane is human.`,
+      `Required check ${checkFloor.missing.join(", ")} is not on this commit yet, so the lane is not auto-eligible.`,
     );
   } else if (checkFloor.failed.length > 0) {
     raise("light");
@@ -342,12 +311,11 @@ export function evaluate(input: EvaluationInput): Decision {
     note("checks:required", checkFloor.required.length > 0);
   }
 
-  const nothingCounted = floors.size.files === 0 && floors.manifests.length === 0 && !hardHuman && floors.sensitive.length === 0 && floors.sourceChanged.length === 0 && floors.tests.changed.length === 0;
-  if (nothingCounted && laneRank(lane) < laneRank(input.config.lanes.defaultLane)) {
+  if (!input.agent && laneRank(lane) < laneRank(input.config.lanes.defaultLane)) {
     raise(input.config.lanes.defaultLane);
     note("default:lane", true, input.config.lanes.defaultLane);
     reasons.push(
-      `No size, test, or path rule matched, so the default lane is ${laneProse(input.config.lanes.defaultLane)}.`,
+      `No tighter rule matched, so the default lane is ${laneProse(input.config.lanes.defaultLane)}.`,
     );
   } else {
     note("default:lane", false);
@@ -402,9 +370,8 @@ export function evaluate(input: EvaluationInput): Decision {
     );
   }
 
-  return finish({
-    hold: false,
-    noDecision: false,
+  return {
+    kind: "lane",
     lane,
     laneWithoutStruggleBump,
     reasons,
@@ -412,7 +379,7 @@ export function evaluate(input: EvaluationInput): Decision {
     signals,
     auditSampled,
     ciState: ci,
-  });
+  };
 }
 
 export function auditSample(headSha: string, rate: number): boolean {
@@ -428,9 +395,8 @@ export function auditSample(headSha: string, rate: number): boolean {
  * no_decision is stricter still, so it never counts as a lower lane.
  */
 export function decisionStrictness(decision: Decision): number {
-  if (decision.noDecision) return 3;
-  if (decision.hold) return 2;
-  if (!decision.lane) return 3;
+  if (decision.kind === "no_decision") return 3;
+  if (decision.kind === "hold") return 2;
   return laneRank(decision.lane);
 }
 
@@ -440,7 +406,7 @@ function redDecision(
   hardHuman: boolean,
   reasons: string[],
   note: (rule: string, matched: boolean, raisesTo?: Lane) => void,
-): Omit<Decision, "trace" | "signals" | "auditSampled" | "ciState"> {
+): { kind: "hold" | "lane"; reasons: string[] } {
   const testsForceHuman =
     (floors.tests.deleted.length > 0 ||
       floors.tests.skipped.length > 0 ||
@@ -495,13 +461,7 @@ function redDecision(
     reasons.push(
       `botfault cause is ${verdict.cause} with ${loop.reason}, so nobody was requested.`,
     );
-    return {
-      hold: true,
-      noDecision: false,
-      lane: null,
-      laneWithoutStruggleBump: null,
-      reasons,
-    };
+    return { kind: "hold", reasons };
   }
 
   if (humanFloor) {
@@ -513,23 +473,11 @@ function redDecision(
   note("botfault:hold", true);
   if (input.draft) reasons.push("This pull request is a draft, so nobody was requested.");
   reasons.push(ciHoldSentence(ciStateOf(input)));
-  return {
-    hold: true,
-    noDecision: false,
-    lane: null,
-    laneWithoutStruggleBump: null,
-    reasons,
-  };
+  return { kind: "hold", reasons };
 }
 
-function heldOrHuman(
-  human: boolean,
-  reasons: string[],
-): Omit<Decision, "trace" | "signals" | "auditSampled" | "ciState"> {
-  if (!human) {
-    return { hold: true, noDecision: false, lane: null, laneWithoutStruggleBump: null, reasons };
-  }
-  return { hold: false, noDecision: false, lane: "human", laneWithoutStruggleBump: "human", reasons };
+function heldOrHuman(human: boolean, reasons: string[]): { kind: "hold" | "lane"; reasons: string[] } {
+  return human ? { kind: "lane", reasons } : { kind: "hold", reasons };
 }
 
 function loopOpen(
@@ -569,7 +517,7 @@ interface Floors {
   tests: { changed: string[]; deleted: string[]; skipped: string[]; patchUnknown: string[] };
   sourceChanged: string[];
   manifests: string[];
-  checks: Map<string, string>;
+  checks: CheckRun[];
 }
 
 function classifyFloors(input: EvaluationInput): Floors {
@@ -588,7 +536,7 @@ function classifyFloors(input: EvaluationInput): Floors {
     if (file.previousFilename) names.push(file.previousFilename);
     for (const name of names) {
       for (const floor of floors) {
-        if (matchAny([floor.pattern], name)) {
+        if (matchGlobIgnoreCase(floor.pattern, name)) {
           policyFiles.push({ path: name, kind: floor.kind });
           break;
         }
@@ -597,11 +545,7 @@ function classifyFloors(input: EvaluationInput): Floors {
       if (sensitivePattern) sensitive.push(name);
     }
 
-    const ignored = matchAny(input.config.signals.size.ignore, file.filename);
-    if (!ignored && file.status !== "removed") {
-      lines += Math.max(0, file.additions) + Math.max(0, file.deletions);
-      files += 1;
-    } else if (!ignored && file.status === "removed") {
+    if (!matchAny(input.config.signals.size.ignore, file.filename)) {
       lines += Math.max(0, file.additions) + Math.max(0, file.deletions);
       files += 1;
     }
@@ -637,34 +581,31 @@ function classifyFloors(input: EvaluationInput): Floors {
     },
     sourceChanged: unique(sourceChanged),
     manifests,
-    checks: checkMap(input),
+    checks: consideredChecks(input),
   };
 }
 
-function requiredCheckFloor(input: EvaluationInput, checks: Map<string, string>): { required: string[]; missing: string[]; failed: string[] } {
-  const required = input.agent ? (input.config.agents[input.agent.name] ?? input.config.agents.default)?.requireChecks ?? [] : [];
+function requiredCheckFloor(input: EvaluationInput): { required: RequiredCheck[]; missing: string[]; failed: string[] } {
+  const required = input.agent
+    ? (input.config.agents[input.agent.name] ?? input.config.agents.default)?.requireChecks ?? []
+    : [];
+  const checks = consideredChecks(input);
   const missing: string[] = [];
   const failed: string[] = [];
-  for (const name of required) {
-    const conclusion = lookupCheck(checks, name);
-    if (!conclusion) missing.push(name);
-    else if (conclusion !== "success") failed.push(name);
+  for (const requiredCheck of required) {
+    const found = checks.find((check) => sameCheck(check, requiredCheck));
+    const label = `${requiredCheck.name} (${requiredCheck.app})`;
+    if (!found) missing.push(label);
+    else if ((found.conclusion ?? "") !== "success") failed.push(label);
   }
   return { required, missing, failed };
 }
 
-function lookupCheck(checks: Map<string, string>, name: string): string | null {
-  const direct = checks.get(name.toLowerCase());
-  if (direct) return direct;
-  return null;
-}
-
-function checkMap(input: EvaluationInput): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const check of consideredChecks(input)) {
-    map.set(check.name.toLowerCase(), check.conclusion ?? check.status ?? "missing");
-  }
-  return map;
+function sameCheck(check: CheckRun, required: RequiredCheck): boolean {
+  return (
+    check.name.toLowerCase() === required.name.toLowerCase() &&
+    (check.app ?? "").toLowerCase() === required.app.toLowerCase()
+  );
 }
 
 function agentCap(input: EvaluationInput): Lane | null {
@@ -682,7 +623,7 @@ export function ciStateOf(input: Pick<EvaluationInput, "checks" | "statuses" | "
   const badCheck = checks.some(
     (check) => check.status === "completed" && !OK_CONCLUSIONS.has(check.conclusion ?? ""),
   );
-  const badStatus = statuses.some((status) => status.state !== "success");
+  const badStatus = statuses.some((status) => status.state !== "success" && status.state !== "pending");
   if (badCheck || badStatus) return "red";
   if (pendingCheck || pendingStatus) return "pending";
   return "green";
@@ -702,7 +643,14 @@ function skipAdded(patch: string): boolean {
     .split(/\r?\n/)
     .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
     .join("\n");
-  return /\.skip\b/.test(added) || /\bxit\s*\(/.test(added) || /@pytest\.mark\.skip\b/.test(added);
+  return (
+    /\.skip\b/.test(added) ||
+    /\.only\b/.test(added) ||
+    /\bxit\s*\(/.test(added) ||
+    /\bxdescribe\s*\(/.test(added) ||
+    /\bt\.Skip\b/.test(added) ||
+    /@pytest\.mark\.skip\b/.test(added)
+  );
 }
 
 function floorSentence(kind: string, path: string): string {
@@ -732,7 +680,7 @@ function collectSignals(input: EvaluationInput): SignalRecord[] {
     {
       id: "ci",
       value: ciStateOf(input),
-      provenance: input.filesTruncated ? "observed" : "observed",
+      provenance: "observed",
     },
     {
       id: "size",
@@ -775,11 +723,12 @@ function collectSignals(input: EvaluationInput): SignalRecord[] {
     },
   ];
   const agentPolicy = input.agent ? input.config.agents[input.agent.name] ?? input.config.agents.default : undefined;
-  for (const name of agentPolicy?.requireChecks ?? []) {
-    const found = (floors?.checks ?? checkMap(input)).get(name.toLowerCase()) ?? null;
+  const seenChecks = floors?.checks ?? consideredChecks(input);
+  for (const required of agentPolicy?.requireChecks ?? []) {
+    const found = seenChecks.find((check) => sameCheck(check, required));
     records.push({
-      id: `checks:${name}`,
-      value: found,
+      id: `checks:${required.name}`,
+      value: found ? (found.conclusion ?? found.status ?? "missing") : null,
       provenance: found ? "observed" : "unknown",
     });
   }
@@ -802,6 +751,29 @@ function uniqueHits(values: { path: string; kind: string }[]): { path: string; k
   return out;
 }
 
-function finish(decision: Decision): Decision {
-  return decision;
+function humanLane(
+  input: EvaluationInput,
+  reasons: string[],
+  trace: TraceEntry[],
+  signals: SignalRecord[],
+): Decision {
+  return {
+    kind: "lane",
+    lane: "human",
+    laneWithoutStruggleBump: "human",
+    reasons,
+    trace,
+    signals,
+    auditSampled: false,
+    ciState: ciStateOf(input),
+  };
+}
+
+function holdDecision(
+  reasons: string[],
+  trace: TraceEntry[],
+  signals: SignalRecord[],
+  ciState: Decision["ciState"],
+): Decision {
+  return { kind: "hold", reasons, trace, signals, auditSampled: false, ciState };
 }

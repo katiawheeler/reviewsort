@@ -1,3 +1,4 @@
+import { getOctokit } from "@actions/github";
 import { describe, expect, it } from "vitest";
 import { ALLOWED_CALLS, AllowlistError, allowlistOctokit } from "../src/allowlist.js";
 
@@ -32,6 +33,23 @@ describe("octokit allowlist", () => {
     const rest = client.rest as unknown as { git: { createCommit: () => void }; repos: { merge: () => void } };
     expect(() => rest.git.createCommit()).toThrow(AllowlistError);
     expect(() => rest.repos.merge()).toThrow(AllowlistError);
+  });
+
+  it("throws on request, graphql, and paginate before any HTTP call", async () => {
+    const seen: string[] = [];
+    const fetch = async (url: string, init: { method?: string }) => {
+      seen.push(`${init.method ?? "GET"} ${url}`);
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const wrapped = allowlistOctokit(getOctokit("t", { request: { fetch } })) as unknown as {
+      request: (route: string) => Promise<unknown>;
+      graphql: unknown;
+      paginate: unknown;
+    };
+    expect(() => wrapped.request("PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge")).toThrow(/request/);
+    expect(() => wrapped.graphql).toThrow(/graphql/);
+    expect(() => wrapped.paginate).toThrow(/paginate/);
+    expect(seen).toEqual([]);
   });
 
   it("lists the reviewsort calls and nothing that merges or approves", () => {

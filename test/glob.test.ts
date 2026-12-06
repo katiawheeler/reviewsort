@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchGlob } from "../src/glob.js";
+import { isSafeGlob, matchGlob } from "../src/glob.js";
 import { codeownersMatch } from "../src/codeowners.js";
 
 describe("globs", () => {
@@ -14,6 +14,14 @@ describe("globs", () => {
     expect(matchGlob("requirements*.txt", "requirements-dev.txt")).toBe(true);
     expect(matchGlob(".github/workflows/**", ".github/workflows/ci.yml")).toBe(true);
     expect(matchGlob("**/AGENTS.md", "packages/web/AGENTS.md")).toBe(true);
+    expect(matchGlob("**/*.{tf,tfvars}", "infra2/main.tf")).toBe(true);
+    expect(matchGlob("**/*.{tf,tfvars}", "infra2/main.tfvars")).toBe(true);
+    expect(matchGlob("**/*.{tf,tfvars}", "infra2/main.md")).toBe(false);
+  });
+
+  it("rejects an unmatched brace", () => {
+    expect(isSafeGlob("**/*.{tf,tfvars}")).toBe(true);
+    expect(isSafeGlob("**/*.{tf")).toBe(false);
   });
 
   it("matches CODEOWNERS the way the last matching rule wins for a path", () => {

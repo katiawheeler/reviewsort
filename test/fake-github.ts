@@ -61,8 +61,8 @@ export class FakeGitHub implements GitHub {
     return this.calls.filter((call) => WRITES.has(call));
   }
 
-  repo(): { owner: string; repo: string } {
-    return { owner: "acme", repo: "api" };
+  repo(): { owner: string; repo: string; id: number | null } {
+    return { owner: "acme", repo: "api", id: 1 };
   }
 
   async getPullRequest(): Promise<PullRequestDetails> {
@@ -100,9 +100,9 @@ export class FakeGitHub implements GitHub {
     return this.statuses;
   }
 
-  async listArtifacts(): Promise<ArtifactInfo[]> {
-    this.calls.push("listArtifacts");
-    return this.artifacts;
+  async listArtifacts(name: string): Promise<ArtifactInfo[]> {
+    this.calls.push(`listArtifacts:${name}`);
+    return this.artifacts.filter((artifact) => artifact.name === name);
   }
 
   async downloadArtifact(id: number): Promise<Buffer> {

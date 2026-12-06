@@ -51,6 +51,9 @@ lanes:
     light: review/light
     human: review/human
   fork: needs-human
+  # Human authors who hit no tighter rule use this lane.
+  # Set auto_eligible if a small human diff should skip a person.
+  # An agent can still be auto_eligible when that agent's max_lane says so.
   default: light
 
 signals:
@@ -94,7 +97,8 @@ agents:
   claude-code:
     max_lane: auto_eligible
     require_checks:
-      - coderabbit
+      - name: coderabbit
+        app: coderabbitai
   copilot:
     max_lane: light
     exclude_requester_from_reviewers: true
@@ -126,8 +130,8 @@ ci:
       to: light
     max_handbacks: 2
     max_reruns: 1
-    # A stale record is an unknown. One section of the spec says hold; the
-    # acceptance checks say human. human is the default and can be set to hold or ignore.
+    # While CI is not green, a stale record holds so the fix loop can finish.
+    # Once CI is green, a stale record is human. hold and ignore are accepted.
     on_stale: human
     label_prefix: agent-fail/
     budgets_from: botfault

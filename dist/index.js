@@ -150832,8 +150832,9 @@ class AllowlistError extends Error {
     }
 }
 /**
- * Wrap an Octokit-like client so only the reviewsort read and write calls exist.
- * Merge, review creation, and git writes are absent and throw.
+ * Wrap an Octokit client so only `rest` exists, and only the reviewsort calls
+ * on it. `request`, `graphql`, `paginate`, and every other property throw.
+ * Merge, review creation, and git writes throw.
  */
 function allowlistOctokit(client) {
     const rest = new Proxy({}, {
@@ -150860,7 +150861,18 @@ function allowlistOctokit(client) {
             });
         },
     });
-    return { ...client, rest };
+    const exposed = { rest };
+    return new Proxy(exposed, {
+        get(target, prop, receiver) {
+            if (prop === "rest")
+                return Reflect.get(target, prop, receiver);
+            if (prop === "then")
+                return undefined;
+            if (typeof prop === "symbol")
+                return Reflect.get(target, prop, receiver);
+            throw new AllowlistError(String(prop));
+        },
+    });
 }
 
 ;// CONCATENATED MODULE: ./src/octokit-github.ts
@@ -150871,16 +150883,18 @@ class ActionGitHub {
     octokit;
     owner;
     name;
-    constructor(octokit, owner, name) {
+    repositoryId;
+    constructor(octokit, owner, name, repositoryId) {
         this.octokit = octokit;
         this.owner = owner;
         this.name = name;
+        this.repositoryId = repositoryId;
     }
-    static create(token, owner, repo) {
-        return new ActionGitHub(allowlistOctokit(getOctokit(token)), owner, repo);
+    static create(token, owner, repo, repositoryId) {
+        return new ActionGitHub(allowlistOctokit(getOctokit(token)), owner, repo, repositoryId);
     }
     repo() {
-        return { owner: this.owner, repo: this.name };
+        return { owner: this.owner, repo: this.name, id: this.repositoryId };
     }
     async getPullRequest(number) {
         const response = await this.octokit.rest.pulls.get({
@@ -150983,6 +150997,7 @@ class ActionGitHub {
             name: check.name,
             status: check.status,
             conclusion: check.conclusion,
+            app: check.app?.slug ?? null,
         }));
     }
     async listStatuses(sha) {
@@ -150997,18 +151012,31 @@ class ActionGitHub {
             state: status.state,
         }));
     }
-    async listArtifacts() {
-        const response = await this.octokit.rest.actions.listArtifactsForRepo({
-            owner: this.owner,
-            repo: this.name,
-            per_page: 100,
-        });
-        return response.data.artifacts.map((artifact) => ({
-            id: artifact.id,
-            name: artifact.name,
-            createdAt: artifact.created_at ?? "",
-            expired: Boolean(artifact.expired),
-        }));
+    async listArtifacts(name) {
+        const items = [];
+        for (let page = 1; page <= 20; page += 1) {
+            const response = await this.octokit.rest.actions.listArtifactsForRepo({
+                owner: this.owner,
+                repo: this.name,
+                name,
+                per_page: 100,
+                page,
+            });
+            for (const artifact of response.data.artifacts) {
+                const run = artifact.workflow_run;
+                items.push({
+                    id: artifact.id,
+                    name: artifact.name,
+                    createdAt: artifact.created_at ?? "",
+                    expired: Boolean(artifact.expired),
+                    headSha: run?.head_sha ?? "",
+                    headRepositoryId: run?.head_repository_id ?? null,
+                });
+            }
+            if (response.data.artifacts.length < 100)
+                break;
+        }
+        return items;
     }
     async downloadArtifact(id) {
         const response = await this.octokit.rest.actions.downloadArtifact({
@@ -151197,11 +151225,11 @@ function laneProse(lane) {
 const STICKY_MARKER = "<!-- reviewsort:sticky -->";
 const HISTORY_PREFIX = "<!-- reviewsort:history ";
 function renderSticky(input) {
-    const headline = input.decision.hold
+    const headline = input.decision.kind === "hold"
         ? "HOLD"
-        : input.decision.noDecision
+        : input.decision.kind === "no_decision"
             ? "NO DECISION"
-            : laneLabel(input.decision.lane ?? "human");
+            : laneLabel(input.decision.lane);
     const bits = [
         input.agentName ? `agent: ${input.agentName}` : "human author",
         `CI ${input.decision.ciState}`,
@@ -151214,7 +151242,7 @@ function renderSticky(input) {
         "Why",
         ...input.decision.reasons.map((reason) => `- ${reason}`),
     ];
-    if (input.decision.hold || input.decision.noDecision || input.decision.lane === "auto_eligible") {
+    if (input.decision.kind !== "lane" || input.decision.lane === "auto_eligible") {
         lines.push("", "Asked: nobody");
     }
     else if (input.reviewers.length === 0) {
@@ -151228,7 +151256,7 @@ function renderSticky(input) {
             lines.push("Shadow mode does not request reviewers.");
     }
     lines.push(`Policy: ${input.policyPath} @ ${shortSha(input.policyRef)}   mode: ${input.mode}`, `Decision is for head ${shortSha(input.headSha)} only. A new push re-decides.`);
-    if (input.decision.lane && input.decision.laneWithoutStruggleBump && input.decision.lane !== input.decision.laneWithoutStruggleBump) {
+    if (input.decision.kind === "lane" && input.decision.lane !== input.decision.laneWithoutStruggleBump) {
         lines.push(`Without the struggle bump the lane would be ${laneProse(input.decision.laneWithoutStruggleBump)}.`);
     }
     if (input.keepHistory) {
@@ -151273,11 +151301,11 @@ function appendHistory(existing, sha, lane) {
     return next.slice(-20);
 }
 function historyLane(decision) {
-    if (decision.hold)
+    if (decision.kind === "hold")
         return "hold";
-    if (decision.noDecision)
+    if (decision.kind === "no_decision")
         return "no_decision";
-    return decision.lane ?? "human";
+    return decision.lane;
 }
 function historyMarker(decisions) {
     return `${HISTORY_PREFIX}${JSON.stringify({ decisions })} -->`;
@@ -164549,18 +164577,14 @@ function preprocess(fn, schema) {
 /**
  * Glob match for reviewsort policy paths.
  * `**` crosses directories. A pattern with no slash matches a basename anywhere.
- * Patterns are matched against repo-relative paths using `/`.
+ * `{a,b}` expands to alternatives. Patterns are matched against repo-relative paths using `/`.
  */
 function matchGlob(pattern, filePath) {
     const path = filePath.replace(/^\/+/, "").replace(/\\/g, "/");
     const source = pattern.trim().replace(/\\/g, "/");
     if (!source || source.startsWith("!"))
         return false;
-    const body = globToRegExp(source);
-    if (!source.includes("/")) {
-        return new RegExp(`(^|/)${body}$`).test(path);
-    }
-    return new RegExp(`^${body}$`).test(path);
+    return expandBraces(source).some((alternative) => matchOne(alternative, path));
 }
 function matchAny(patterns, filePath) {
     return patterns.some((pattern) => matchGlob(pattern, filePath));
@@ -164572,15 +164596,25 @@ function firstMatch(patterns, filePath) {
     }
     return null;
 }
+/** Case-insensitive match for built-in floors. Config globs stay case-sensitive. */
+function matchGlobIgnoreCase(pattern, filePath) {
+    return matchGlob(pattern.toLowerCase(), filePath.toLowerCase());
+}
 function isSafeGlob(pattern) {
     const trimmed = pattern.trim();
     if (!trimmed || trimmed.startsWith("!"))
         return false;
     if (trimmed.includes("\0"))
         return false;
+    const expanded = expandBraces(trimmed);
+    if (expanded.length === 0 || expanded.length > 32)
+        return false;
+    if (expanded.some((item) => item.includes("{") || item.includes("}")))
+        return false;
     return true;
 }
-function globToRegExp(pattern) {
+/** Body of a glob, shared with CODEOWNERS so `**` means the same thing. */
+function compileGlobBody(pattern) {
     let out = "";
     for (let i = 0; i < pattern.length; i += 1) {
         if (pattern.startsWith("**/", i)) {
@@ -164602,6 +164636,57 @@ function globToRegExp(pattern) {
             out += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     }
     return out;
+}
+function matchOne(pattern, path) {
+    const body = compileGlobBody(pattern);
+    if (!pattern.includes("/")) {
+        return new RegExp(`(^|/)${body}$`).test(path);
+    }
+    return new RegExp(`^${body}$`).test(path);
+}
+function expandBraces(pattern) {
+    const start = pattern.indexOf("{");
+    if (start < 0)
+        return [pattern];
+    let depth = 0;
+    let end = -1;
+    for (let i = start; i < pattern.length; i += 1) {
+        const char = pattern[i];
+        if (char === "{")
+            depth += 1;
+        else if (char === "}") {
+            depth -= 1;
+            if (depth === 0) {
+                end = i;
+                break;
+            }
+        }
+    }
+    if (end < 0)
+        return [pattern];
+    const prefix = pattern.slice(0, start);
+    const suffix = pattern.slice(end + 1);
+    const parts = splitCommas(pattern.slice(start + 1, end));
+    return parts.flatMap((part) => expandBraces(prefix + part + suffix));
+}
+function splitCommas(body) {
+    const parts = [];
+    let depth = 0;
+    let current = "";
+    for (const char of body) {
+        if (char === "{")
+            depth += 1;
+        else if (char === "}" && depth > 0)
+            depth -= 1;
+        if (char === "," && depth === 0) {
+            parts.push(current);
+            current = "";
+            continue;
+        }
+        current += char;
+    }
+    parts.push(current);
+    return parts;
 }
 
 ;// CONCATENATED MODULE: ./src/config.ts
@@ -164642,9 +164727,14 @@ const detectSchema = object({
         .default(BOTFAULT_DEFAULT_AGENT_NAMES),
 })
     .strict();
+const requiredCheckSchema = object({
+    name: schemas_string().min(1).max(80),
+    app: schemas_string().min(1).max(80),
+})
+    .strict();
 const agentSchema = object({
     max_lane: laneSchema.optional(),
-    require_checks: array(schemas_string().min(1).max(80)).max(20).optional(),
+    require_checks: array(requiredCheckSchema).max(20).optional(),
     exclude_requester_from_reviewers: schemas_boolean().optional(),
 })
     .strict();
@@ -164899,8 +164989,22 @@ function builtinFloorGlobs(configPath, botfaultConfigPath) {
         { pattern: botfaultConfigPath, kind: "botfault-config" },
         { pattern: "**/AGENTS.md", kind: "instructions" },
         { pattern: "**/CLAUDE.md", kind: "instructions" },
+        { pattern: "**/GEMINI.md", kind: "instructions" },
         { pattern: "**/.cursorrules", kind: "instructions" },
+        { pattern: "**/.windsurfrules", kind: "instructions" },
         { pattern: ".cursor/**", kind: "instructions" },
+        { pattern: ".claude/settings.json", kind: "instructions" },
+        { pattern: "**/.claude/settings.json", kind: "instructions" },
+        { pattern: ".github/copilot-instructions.md", kind: "instructions" },
+        { pattern: "**/.github/copilot-instructions.md", kind: "instructions" },
+        { pattern: ".github/instructions/*.instructions.md", kind: "instructions" },
+        { pattern: "**/.github/instructions/*.instructions.md", kind: "instructions" },
+        { pattern: ".github/instructions/**/*.instructions.md", kind: "instructions" },
+        { pattern: "**/dependabot.yml", kind: "build" },
+        { pattern: "**/dependabot.yaml", kind: "build" },
+        { pattern: "**/Makefile", kind: "build" },
+        { pattern: ".github/actions/**", kind: "action" },
+        { pattern: "**/.github/actions/**", kind: "action" },
         { pattern: "**/action.yml", kind: "action" },
         { pattern: "**/action.yaml", kind: "action" },
         { pattern: "**/Dockerfile", kind: "build" },
@@ -164953,7 +165057,7 @@ function config_finalize(data) {
     const defaultRaw = data.agents.default;
     const defaultPolicy = {
         maxLane: defaultRaw?.max_lane ?? "light",
-        requireChecks: defaultRaw?.require_checks ?? [],
+        requireChecks: (defaultRaw?.require_checks ?? []).map((check) => ({ ...check })),
         excludeRequester: defaultRaw?.exclude_requester_from_reviewers ?? false,
     };
     const agents = { default: defaultPolicy };
@@ -164965,7 +165069,7 @@ function config_finalize(data) {
             throw new ConfigError(`agents.${name}.max_lane is not a lane`);
         agents[name] = {
             maxLane,
-            requireChecks: raw.require_checks ?? defaultPolicy.requireChecks,
+            requireChecks: (raw.require_checks ?? defaultPolicy.requireChecks).map((check) => ({ ...check })),
             excludeRequester: raw.exclude_requester_from_reviewers ?? defaultPolicy.excludeRequester,
         };
     }
@@ -165157,17 +165261,7 @@ function evaluate(input) {
     if (!input.configReadable) {
         note("floor:unreadable-config", true, "human");
         reasons.push("The config on the base branch could not be read, so the lane is human.");
-        return finish({
-            hold: false,
-            noDecision: false,
-            lane: "human",
-            laneWithoutStruggleBump: "human",
-            reasons,
-            trace,
-            signals,
-            auditSampled: false,
-            ciState: ciStateOf(input),
-        });
+        return humanLane(input, reasons, trace, signals);
     }
     const floors = classifyFloors(input);
     const hardHuman = floors.policyFiles.length > 0 || input.fork || input.filesTruncated;
@@ -165178,17 +165272,7 @@ function evaluate(input) {
     if (input.identityUnknown) {
         note("identity:unknown", true, "human");
         reasons.push("Agent identity could not be determined, so the lane is human.");
-        return finish({
-            hold: false,
-            noDecision: false,
-            lane: "human",
-            laneWithoutStruggleBump: "human",
-            reasons,
-            trace,
-            signals,
-            auditSampled: false,
-            ciState: ciStateOf(input),
-        });
+        return humanLane(input, reasons, trace, signals);
     }
     note("identity:unknown", false);
     if (input.fork)
@@ -165215,79 +165299,65 @@ function evaluate(input) {
         input.config.ci.botfault.closedNoDecision.includes(cause)) {
         note("botfault:closed", true);
         reasons.push(`botfault cause is ${cause} on a closed pull request, so no review was requested.`);
-        return finish({
-            hold: false,
-            noDecision: true,
-            lane: null,
-            laneWithoutStruggleBump: null,
+        return {
+            kind: "no_decision",
             reasons,
             trace,
             signals,
             auditSampled: false,
             ciState: ciStateOf(input),
-        });
+        };
     }
     note("botfault:closed", false);
+    const ci = ciStateOf(input);
+    note(ci === "green" ? "ci:green" : "ci:not-green", true);
+    if (ci !== "green") {
+        const held = redDecision(input, floors, hardHuman, reasons, note);
+        if (held.kind === "hold")
+            return holdDecision(reasons, trace, signals, ci);
+        return {
+            kind: "lane",
+            lane: "human",
+            laneWithoutStruggleBump: "human",
+            reasons: held.reasons,
+            trace,
+            signals,
+            auditSampled: false,
+            ciState: ci,
+        };
+    }
+    if (input.draft && !hardHuman && floors.sensitive.length === 0 && !testHuman(floors, input)) {
+        note("pr:draft", true);
+        reasons.push("This pull request is a draft, so nobody was requested.");
+        return holdDecision(reasons, trace, signals, ci);
+    }
+    note("pr:draft", input.draft);
+    // A stale record is unknown once CI is green (human). While CI is red or
+    // pending the hold above keeps the fix loop from paging a person.
     if (input.botfaultStale && input.config.ci.botfault.onStale !== "ignore") {
         note("botfault:stale", true, input.config.ci.botfault.onStale === "human" ? "human" : undefined);
         if (input.config.ci.botfault.onStale === "hold" && !hardHuman && floors.sensitive.length === 0) {
             reasons.push("The botfault record is for a different commit, so nobody was requested.");
-            return finish({
-                hold: true,
-                noDecision: false,
-                lane: null,
-                laneWithoutStruggleBump: null,
-                reasons,
-                trace,
-                signals,
-                auditSampled: false,
-                ciState: ciStateOf(input),
-            });
+            return holdDecision(reasons, trace, signals, ci);
         }
         reasons.push("The botfault record is for a different commit, so the lane is human.");
-        return finish({
-            hold: false,
-            noDecision: false,
+        return {
+            kind: "lane",
             lane: "human",
             laneWithoutStruggleBump: "human",
             reasons,
             trace,
             signals,
             auditSampled: false,
-            ciState: ciStateOf(input),
-        });
+            ciState: ci,
+        };
     }
     note("botfault:stale", input.botfaultStale);
-    const ci = ciStateOf(input);
-    note(ci === "green" ? "ci:green" : "ci:not-green", true);
-    if (ci !== "green") {
-        const held = redDecision(input, floors, hardHuman, reasons, note);
-        return finish({ ...held, trace, signals, ciState: ci, auditSampled: false });
-    }
-    if (input.draft && !hardHuman && floors.sensitive.length === 0 && !testHuman(floors, input)) {
-        note("pr:draft", true);
-        reasons.push("This pull request is a draft, so nobody was requested.");
-        return finish({
-            hold: true,
-            noDecision: false,
-            lane: null,
-            laneWithoutStruggleBump: null,
-            reasons,
-            trace,
-            signals,
-            auditSampled: false,
-            ciState: ci,
-        });
-    }
-    note("pr:draft", input.draft);
     let lane = "auto_eligible";
     const raise = (next) => {
         lane = raiseLane(lane, next);
     };
-    if (hardHuman || floors.sensitive.length > 0 || (floors.sensitive.length > 0 && input.codeownersState !== "ok")) {
-        raise("human");
-    }
-    if (floors.sensitive.length > 0 && input.codeownersState !== "ok")
+    if (hardHuman || floors.sensitive.length > 0)
         raise("human");
     if (floors.tests.deleted.length > 0 || floors.tests.skipped.length > 0 || floors.tests.patchUnknown.length > 0) {
         raise(input.config.signals.tests.deletedOrSkipped);
@@ -165344,11 +165414,11 @@ function evaluate(input) {
     else {
         note("dependencies", false);
     }
-    const checkFloor = requiredCheckFloor(input, floors.checks);
+    const checkFloor = requiredCheckFloor(input);
     if (checkFloor.missing.length > 0) {
-        raise("human");
-        note("checks:required", true, "human");
-        reasons.push(`Required check ${checkFloor.missing.join(", ")} is missing on this commit, so the lane is human.`);
+        raise("light");
+        note("checks:required", true, "light");
+        reasons.push(`Required check ${checkFloor.missing.join(", ")} is not on this commit yet, so the lane is not auto-eligible.`);
     }
     else if (checkFloor.failed.length > 0) {
         raise("light");
@@ -165358,11 +165428,10 @@ function evaluate(input) {
     else {
         note("checks:required", checkFloor.required.length > 0);
     }
-    const nothingCounted = floors.size.files === 0 && floors.manifests.length === 0 && !hardHuman && floors.sensitive.length === 0 && floors.sourceChanged.length === 0 && floors.tests.changed.length === 0;
-    if (nothingCounted && lanes_laneRank(lane) < lanes_laneRank(input.config.lanes.defaultLane)) {
+    if (!input.agent && lanes_laneRank(lane) < lanes_laneRank(input.config.lanes.defaultLane)) {
         raise(input.config.lanes.defaultLane);
         note("default:lane", true, input.config.lanes.defaultLane);
-        reasons.push(`No size, test, or path rule matched, so the default lane is ${laneProse(input.config.lanes.defaultLane)}.`);
+        reasons.push(`No tighter rule matched, so the default lane is ${laneProse(input.config.lanes.defaultLane)}.`);
     }
     else {
         note("default:lane", false);
@@ -165409,9 +165478,8 @@ function evaluate(input) {
             ? "Size, paths, tests, and checks are inside the auto-eligible caps."
             : `The lane is ${laneProse(lane)}.`);
     }
-    return finish({
-        hold: false,
-        noDecision: false,
+    return {
+        kind: "lane",
         lane,
         laneWithoutStruggleBump,
         reasons,
@@ -165419,7 +165487,7 @@ function evaluate(input) {
         signals,
         auditSampled,
         ciState: ci,
-    });
+    };
 }
 function auditSample(headSha, rate) {
     if (rate <= 0)
@@ -165435,12 +165503,10 @@ function auditSample(headSha, rate) {
  * no_decision is stricter still, so it never counts as a lower lane.
  */
 function decisionStrictness(decision) {
-    if (decision.noDecision)
+    if (decision.kind === "no_decision")
         return 3;
-    if (decision.hold)
+    if (decision.kind === "hold")
         return 2;
-    if (!decision.lane)
-        return 3;
     return laneRank(decision.lane);
 }
 function redDecision(input, floors, hardHuman, reasons, note) {
@@ -165486,13 +165552,7 @@ function redDecision(input, floors, hardHuman, reasons, note) {
             return heldOrHuman(true, reasons);
         }
         reasons.push(`botfault cause is ${verdict.cause} with ${loop.reason}, so nobody was requested.`);
-        return {
-            hold: true,
-            noDecision: false,
-            lane: null,
-            laneWithoutStruggleBump: null,
-            reasons,
-        };
+        return { kind: "hold", reasons };
     }
     if (humanFloor) {
         note("botfault:hold", false);
@@ -165503,19 +165563,10 @@ function redDecision(input, floors, hardHuman, reasons, note) {
     if (input.draft)
         reasons.push("This pull request is a draft, so nobody was requested.");
     reasons.push(ciHoldSentence(ciStateOf(input)));
-    return {
-        hold: true,
-        noDecision: false,
-        lane: null,
-        laneWithoutStruggleBump: null,
-        reasons,
-    };
+    return { kind: "hold", reasons };
 }
 function heldOrHuman(human, reasons) {
-    if (!human) {
-        return { hold: true, noDecision: false, lane: null, laneWithoutStruggleBump: null, reasons };
-    }
-    return { hold: false, noDecision: false, lane: "human", laneWithoutStruggleBump: "human", reasons };
+    return human ? { kind: "lane", reasons } : { kind: "hold", reasons };
 }
 function loopOpen(verdict, policy) {
     const rerunCauses = new Set(["flaky", "infra"]);
@@ -165558,7 +165609,7 @@ function classifyFloors(input) {
             names.push(file.previousFilename);
         for (const name of names) {
             for (const floor of floors) {
-                if (matchAny([floor.pattern], name)) {
+                if (matchGlobIgnoreCase(floor.pattern, name)) {
                     policyFiles.push({ path: name, kind: floor.kind });
                     break;
                 }
@@ -165567,12 +165618,7 @@ function classifyFloors(input) {
             if (sensitivePattern)
                 sensitive.push(name);
         }
-        const ignored = matchAny(input.config.signals.size.ignore, file.filename);
-        if (!ignored && file.status !== "removed") {
-            lines += Math.max(0, file.additions) + Math.max(0, file.deletions);
-            files += 1;
-        }
-        else if (!ignored && file.status === "removed") {
+        if (!matchAny(input.config.signals.size.ignore, file.filename)) {
             lines += Math.max(0, file.additions) + Math.max(0, file.deletions);
             files += 1;
         }
@@ -165610,34 +165656,29 @@ function classifyFloors(input) {
         },
         sourceChanged: unique(sourceChanged),
         manifests,
-        checks: checkMap(input),
+        checks: consideredChecks(input),
     };
 }
-function requiredCheckFloor(input, checks) {
-    const required = input.agent ? (input.config.agents[input.agent.name] ?? input.config.agents.default)?.requireChecks ?? [] : [];
+function requiredCheckFloor(input) {
+    const required = input.agent
+        ? (input.config.agents[input.agent.name] ?? input.config.agents.default)?.requireChecks ?? []
+        : [];
+    const checks = consideredChecks(input);
     const missing = [];
     const failed = [];
-    for (const name of required) {
-        const conclusion = lookupCheck(checks, name);
-        if (!conclusion)
-            missing.push(name);
-        else if (conclusion !== "success")
-            failed.push(name);
+    for (const requiredCheck of required) {
+        const found = checks.find((check) => sameCheck(check, requiredCheck));
+        const label = `${requiredCheck.name} (${requiredCheck.app})`;
+        if (!found)
+            missing.push(label);
+        else if ((found.conclusion ?? "") !== "success")
+            failed.push(label);
     }
     return { required, missing, failed };
 }
-function lookupCheck(checks, name) {
-    const direct = checks.get(name.toLowerCase());
-    if (direct)
-        return direct;
-    return null;
-}
-function checkMap(input) {
-    const map = new Map();
-    for (const check of consideredChecks(input)) {
-        map.set(check.name.toLowerCase(), check.conclusion ?? check.status ?? "missing");
-    }
-    return map;
+function sameCheck(check, required) {
+    return (check.name.toLowerCase() === required.name.toLowerCase() &&
+        (check.app ?? "").toLowerCase() === required.app.toLowerCase());
 }
 function agentCap(input) {
     if (!input.agent)
@@ -165653,7 +165694,7 @@ function ciStateOf(input) {
     const pendingCheck = checks.some((check) => check.status !== "completed");
     const pendingStatus = statuses.some((status) => status.state === "pending");
     const badCheck = checks.some((check) => check.status === "completed" && !OK_CONCLUSIONS.has(check.conclusion ?? ""));
-    const badStatus = statuses.some((status) => status.state !== "success");
+    const badStatus = statuses.some((status) => status.state !== "success" && status.state !== "pending");
     if (badCheck || badStatus)
         return "red";
     if (pendingCheck || pendingStatus)
@@ -165672,7 +165713,12 @@ function skipAdded(patch) {
         .split(/\r?\n/)
         .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
         .join("\n");
-    return /\.skip\b/.test(added) || /\bxit\s*\(/.test(added) || /@pytest\.mark\.skip\b/.test(added);
+    return (/\.skip\b/.test(added) ||
+        /\.only\b/.test(added) ||
+        /\bxit\s*\(/.test(added) ||
+        /\bxdescribe\s*\(/.test(added) ||
+        /\bt\.Skip\b/.test(added) ||
+        /@pytest\.mark\.skip\b/.test(added));
 }
 function floorSentence(kind, path) {
     if (kind === "workflow")
@@ -165707,7 +165753,7 @@ function collectSignals(input) {
         {
             id: "ci",
             value: ciStateOf(input),
-            provenance: input.filesTruncated ? "observed" : "observed",
+            provenance: "observed",
         },
         {
             id: "size",
@@ -165750,11 +165796,12 @@ function collectSignals(input) {
         },
     ];
     const agentPolicy = input.agent ? input.config.agents[input.agent.name] ?? input.config.agents.default : undefined;
-    for (const name of agentPolicy?.requireChecks ?? []) {
-        const found = (floors?.checks ?? checkMap(input)).get(name.toLowerCase()) ?? null;
+    const seenChecks = floors?.checks ?? consideredChecks(input);
+    for (const required of agentPolicy?.requireChecks ?? []) {
+        const found = seenChecks.find((check) => sameCheck(check, required));
         records.push({
-            id: `checks:${name}`,
-            value: found,
+            id: `checks:${required.name}`,
+            value: found ? (found.conclusion ?? found.status ?? "missing") : null,
             provenance: found ? "observed" : "unknown",
         });
     }
@@ -165775,32 +165822,86 @@ function uniqueHits(values) {
     }
     return out;
 }
-function finish(decision) {
-    return decision;
+function humanLane(input, reasons, trace, signals) {
+    return {
+        kind: "lane",
+        lane: "human",
+        laneWithoutStruggleBump: "human",
+        reasons,
+        trace,
+        signals,
+        auditSampled: false,
+        ciState: ciStateOf(input),
+    };
+}
+function holdDecision(reasons, trace, signals, ciState) {
+    return { kind: "hold", reasons, trace, signals, auditSampled: false, ciState };
 }
 
 ;// CONCATENATED MODULE: ./src/event.ts
 function normalizeEvent(eventName, payload) {
     if (!event_isRecord(payload))
         return ignore("The event payload was empty.");
-    if (eventName !== "workflow_run")
-        return ignore(`Event ${eventName} is not handled. v0.1 runs on workflow_run.`);
+    if (eventName === "workflow_run")
+        return workflowRun(payload);
+    if (eventName === "check_suite")
+        return checkSuite(payload);
+    if (eventName === "pull_request")
+        return pullRequest(payload);
+    return ignore(`Event ${eventName} is not handled. reviewsort runs on workflow_run, check_suite, and pull_request.`);
+}
+function workflowRun(payload) {
     const run = asRecord(payload.workflow_run);
     if (!run)
         return ignore("workflow_run payload is missing workflow_run.");
     const action = asString(payload.action);
     if (action !== "completed")
         return ignore(`workflow_run action ${action ?? "unknown"} is not completed.`);
-    const numbers = asArray(run.pull_requests)
-        .map((item) => (event_isRecord(item) ? asNumber(item.number) : null))
-        .filter((item) => item !== null);
     return {
-        kind: "workflow_run",
+        kind: "decide",
         reason: "",
-        prNumbers: numbers,
+        prNumbers: pullNumbers(run.pull_requests),
         headSha: asString(run.head_sha),
         runId: asNumber(run.id),
     };
+}
+function checkSuite(payload) {
+    const suite = asRecord(payload.check_suite);
+    if (!suite)
+        return ignore("check_suite payload is missing check_suite.");
+    const action = asString(payload.action);
+    if (action !== "completed")
+        return ignore(`check_suite action ${action ?? "unknown"} is not completed.`);
+    return {
+        kind: "decide",
+        reason: "",
+        prNumbers: pullNumbers(suite.pull_requests),
+        headSha: asString(suite.head_sha),
+        runId: asNumber(suite.id),
+    };
+}
+function pullRequest(payload) {
+    const action = asString(payload.action);
+    if (action !== "ready_for_review") {
+        return ignore(`pull_request action ${action ?? "unknown"} is not ready_for_review.`);
+    }
+    const pull = asRecord(payload.pull_request);
+    if (!pull)
+        return ignore("pull_request payload is missing pull_request.");
+    const number = asNumber(pull.number);
+    const head = asRecord(pull.head);
+    return {
+        kind: "decide",
+        reason: "",
+        prNumbers: number == null ? [] : [number],
+        headSha: head ? asString(head.sha) : null,
+        runId: null,
+    };
+}
+function pullNumbers(value) {
+    return asArray(value)
+        .map((item) => (event_isRecord(item) ? asNumber(item.number) : null))
+        .filter((item) => item !== null);
 }
 function ignore(reason) {
     return { kind: "ignore", reason, prNumbers: [], headSha: null, runId: null };
@@ -165858,6 +165959,7 @@ function renderSummary(record) {
 }
 
 ;// CONCATENATED MODULE: ./src/codeowners.ts
+
 function matchCodeowners(content, paths) {
     const rules = parseRules(content);
     const targets = paths.length > 0 ? paths : ["README.md"];
@@ -165918,7 +166020,7 @@ function codeownersMatch(pattern, path) {
     const directory = source.endsWith("/");
     if (directory)
         source = source.slice(0, -1);
-    const body = codeowners_globToRegExp(source);
+    const body = globToRegExp(source);
     if (directory) {
         const rooted = anchored || source.includes("/");
         const prefix = rooted ? "^" : "(?:^|/)";
@@ -165928,29 +166030,8 @@ function codeownersMatch(pattern, path) {
         return new RegExp(`(^|/)${body}$`).test(normalized);
     return new RegExp(`^${body}$`).test(normalized);
 }
-function codeowners_globToRegExp(pattern) {
-    let out = "";
-    for (let i = 0; i < pattern.length; i += 1) {
-        if (pattern.startsWith("**/", i) && (i === 0 || pattern[i - 1] === "/")) {
-            out += "(?:.*/)?";
-            i += 2;
-            continue;
-        }
-        if (pattern.startsWith("**", i)) {
-            const terminal = i + 2 === pattern.length && (i === 0 || pattern[i - 1] === "/");
-            out += terminal ? ".*" : "[^/]*[^/]*";
-            i += 1;
-            continue;
-        }
-        const char = pattern[i];
-        if (char === "*")
-            out += "[^/]*";
-        else if (char === "?")
-            out += "[^/]";
-        else
-            out += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    }
-    return out;
+function globToRegExp(pattern) {
+    return compileGlobBody(pattern);
 }
 
 ;// CONCATENATED MODULE: ./src/reviewers.ts
@@ -166048,12 +166129,76 @@ function parseHandle(handle) {
 
 ;// CONCATENATED MODULE: ./src/zip.ts
 
-/** Pull the first JSON file out of a GitHub artifact zip. */
-function readJsonFromZip(buffer) {
-    let offset = 0;
-    while (offset + 30 < buffer.length) {
-        if (buffer.readUInt32LE(offset) !== 0x04034b50)
+const LOCAL = 0x04034b50;
+const CENTRAL = 0x02014b50;
+const EOCD = 0x06054b50;
+/**
+ * JSON files in a zip, using the central directory for sizes.
+ * @actions/artifact (archiver) sets general-purpose bit 3 and writes 0 in the
+ * local header, then a data descriptor. The central directory has the real sizes.
+ * A zip with only local headers still works when those headers carry sizes.
+ */
+function readJsonFilesFromZip(buffer) {
+    const eocd = findEocd(buffer);
+    if (eocd < 0)
+        return readLocalHeaders(buffer);
+    const total = buffer.readUInt16LE(eocd + 10);
+    let offset = buffer.readUInt32LE(eocd + 16);
+    if (total === 0xffff || offset === 0xffffffff)
+        return [];
+    const files = [];
+    for (let index = 0; index < total; index += 1) {
+        if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== CENTRAL)
             break;
+        const method = buffer.readUInt16LE(offset + 10);
+        const compressed = buffer.readUInt32LE(offset + 20);
+        const nameLength = buffer.readUInt16LE(offset + 28);
+        const extraLength = buffer.readUInt16LE(offset + 30);
+        const commentLength = buffer.readUInt16LE(offset + 32);
+        const localOffset = buffer.readUInt32LE(offset + 42);
+        const nameStart = offset + 46;
+        const name = buffer.toString("utf8", nameStart, nameStart + nameLength);
+        offset = nameStart + nameLength + extraLength + commentLength;
+        if (!name.endsWith(".json") || name.endsWith("/"))
+            continue;
+        const text = readLocal(buffer, localOffset, method, compressed);
+        if (text != null)
+            files.push(text);
+    }
+    return files;
+}
+/** First JSON file, for callers that only need one record. */
+function readJsonFromZip(buffer) {
+    return readJsonFilesFromZip(buffer)[0] ?? null;
+}
+function findEocd(buffer) {
+    const min = Math.max(0, buffer.length - 22 - 0xffff);
+    for (let offset = buffer.length - 22; offset >= min; offset -= 1) {
+        if (buffer.readUInt32LE(offset) === EOCD)
+            return offset;
+    }
+    return -1;
+}
+function readLocal(buffer, localOffset, method, compressed) {
+    if (compressed === 0xffffffff || localOffset < 0 || localOffset + 30 > buffer.length)
+        return null;
+    if (buffer.readUInt32LE(localOffset) !== LOCAL)
+        return null;
+    const nameLength = buffer.readUInt16LE(localOffset + 26);
+    const extraLength = buffer.readUInt16LE(localOffset + 28);
+    const start = localOffset + 30 + nameLength + extraLength;
+    const end = start + compressed;
+    if (start < 0 || end > buffer.length)
+        return null;
+    return zip_decode(buffer.subarray(start, end), method);
+}
+function readLocalHeaders(buffer) {
+    const files = [];
+    let offset = 0;
+    while (offset + 30 <= buffer.length) {
+        if (buffer.readUInt32LE(offset) !== LOCAL)
+            break;
+        const flags = buffer.readUInt16LE(offset + 6);
         const method = buffer.readUInt16LE(offset + 8);
         const compressed = buffer.readUInt32LE(offset + 18);
         const nameLength = buffer.readUInt16LE(offset + 26);
@@ -166061,17 +166206,29 @@ function readJsonFromZip(buffer) {
         const nameStart = offset + 30;
         const name = buffer.toString("utf8", nameStart, nameStart + nameLength);
         const dataStart = nameStart + nameLength + extraLength;
+        if ((flags & 0x8) !== 0 && compressed === 0)
+            break;
         const dataEnd = dataStart + compressed;
         if (dataEnd > buffer.length)
-            return null;
-        const payload = buffer.subarray(dataStart, dataEnd);
+            break;
         if (name.endsWith(".json")) {
-            if (method === 0)
-                return payload.toString("utf8");
-            if (method === 8)
-                return (0,external_node_zlib_.inflateRawSync)(payload).toString("utf8");
+            const text = zip_decode(buffer.subarray(dataStart, dataEnd), method);
+            if (text != null)
+                files.push(text);
         }
         offset = dataEnd;
+    }
+    return files;
+}
+function zip_decode(payload, method) {
+    try {
+        if (method === 0)
+            return payload.toString("utf8");
+        if (method === 8)
+            return (0,external_node_zlib_.inflateRawSync)(payload).toString("utf8");
+    }
+    catch {
+        return null;
     }
     return null;
 }
@@ -166192,14 +166349,19 @@ async function routePullRequest(options, number, eventHead, runId, warn) {
         return record;
     }
     const identity = await loadIdentity(options, loaded.config, pull.baseSha, warn);
+    const active = identity.config;
     const files = await options.github.listFiles(number);
     const checks = await options.github.listChecks(headSha);
     const statuses = await options.github.listStatuses(headSha);
     const codeowners = await loadCodeowners(options, pull.baseSha);
-    const botfault = await loadBotfault(options, pull, loaded.config, warn);
-    const ignoreChecks = [...loaded.config.ci.ignoreChecks];
-    if (loaded.config.ci.ignoreOwnWorkflow && options.workflowName)
-        ignoreChecks.push(options.workflowName);
+    const botfault = await loadBotfault(options, pull, active, warn);
+    const ignoreChecks = [...active.ci.ignoreChecks];
+    if (active.ci.ignoreOwnWorkflow) {
+        if (options.workflowName)
+            ignoreChecks.push(options.workflowName);
+        if (options.jobName)
+            ignoreChecks.push(options.jobName);
+    }
     const agent = identity.detect
         ? detectAgent({
             authorLogin: pull.userLogin,
@@ -166209,7 +166371,7 @@ async function routePullRequest(options, number, eventHead, runId, warn) {
         }, identity.detect)
         : null;
     const evaluation = {
-        config: loaded.config,
+        config: active,
         configPath: options.configPath,
         headSha,
         draft: pull.draft,
@@ -166235,16 +166397,16 @@ async function routePullRequest(options, number, eventHead, runId, warn) {
             `The config on the base branch could not be read (${loaded.error}), so the lane is human.`,
         ];
     }
-    const exclude = excludeLogins(loaded.config, pull, agent?.name ?? null);
+    const exclude = excludeLogins(active, pull, agent?.name ?? null, commitMessagesFromPayload(options.payload));
     const reviews = await options.github.listReviews(number);
     const alreadyReviewed = reviews
         .filter((review) => sameSha(review.commitId, headSha) && review.userLogin)
         .map((review) => review.userLogin);
     const choice = chooseReviewers({
-        config: loaded.config,
-        lane: decision.lane,
-        hold: decision.hold,
-        noDecision: decision.noDecision,
+        config: active,
+        lane: decision.kind === "lane" ? decision.lane : null,
+        hold: decision.kind === "hold",
+        noDecision: decision.kind === "no_decision",
         paths: files.files.map((file) => file.filename),
         codeowners: codeowners.text,
         excludeLogins: exclude,
@@ -166255,24 +166417,24 @@ async function routePullRequest(options, number, eventHead, runId, warn) {
     const dryRun = mode !== "live";
     let labeled = null;
     let requested = [];
-    const closedOrSkipped = pull.state === "closed" || decision.noDecision;
+    const closedOrSkipped = pull.state === "closed" || decision.kind === "no_decision";
     const size = sizeFromDecision(decision, files.files);
     if (!closedOrSkipped) {
         if (mode === "shadow") {
             await upsertComment(options, pull, decision, agent?.name ?? null, size, choice, loaded, mode, false);
         }
         else if (evaluation.fork) {
-            labeled = loaded.config.lanes.fork;
+            labeled = active.lanes.fork;
             await ensureLabel(options, labeled, "fork");
             await options.github.addLabels(number, [labeled]);
         }
-        else if (decision.hold || decision.lane === null) {
-            await removeLaneLabels(options, number, loaded.config);
+        else if (decision.kind === "hold") {
+            await removeLaneLabels(options, number, active);
             await upsertComment(options, pull, decision, agent?.name ?? null, size, choice, loaded, mode, false);
         }
-        else {
-            labeled = loaded.config.lanes.labels[decision.lane];
-            await removeLaneLabels(options, number, loaded.config, labeled);
+        else if (decision.kind === "lane") {
+            labeled = active.lanes.labels[decision.lane];
+            await removeLaneLabels(options, number, active, labeled);
             await ensureLabel(options, labeled, decision.lane);
             await options.github.addLabels(number, [labeled]);
             if (choice.reviewers.length > 0 || choice.teams.length > 0) {
@@ -166308,12 +166470,12 @@ async function routePullRequest(options, number, eventHead, runId, warn) {
         trace: decision.trace,
     });
     await maybeUpload(options, loaded.config, record);
-    options.log(`PR #${number} ${record.hold ? "hold" : record.lane ?? "no decision"} (${mode}).`);
+    options.log(`PR #${number} ${record.hold ? "hold" : record.no_decision ? "no decision" : record.lane ?? "no decision"} (${mode}).`);
     return record;
 }
 async function upsertComment(options, pull, decision, agentName, size, choice, loaded, mode, requested) {
     const comments = await options.github.listComments(pull.number);
-    const existing = findSticky(comments, options.actorLogin);
+    const existing = findSticky(comments, stickyAuthor(options));
     const history = loaded.config.audit.keepCommentHistory
         ? appendHistory(existing ? parseHistory(existing.body) : [], pull.headSha, historyLane(decision))
         : [];
@@ -166337,14 +166499,13 @@ async function upsertComment(options, pull, decision, agentName, size, choice, l
     else
         await options.github.createComment(pull.number, body);
 }
-function findSticky(comments, actor) {
-    const matches = comments.filter((comment) => isSticky(comment.body));
-    const actorHit = actor
-        ? matches.find((comment) => comment.userLogin.toLowerCase() === actor.toLowerCase())
-        : undefined;
-    if (actorHit)
-        return actorHit;
-    return matches.find((comment) => comment.userType === "Bot" || /\[bot\]$/i.test(comment.userLogin)) ?? null;
+function stickyAuthor(options) {
+    const author = options.commentAuthor?.trim();
+    return author && author.length > 0 ? author : "github-actions[bot]";
+}
+function findSticky(comments, author) {
+    const login = author.toLowerCase();
+    return (comments.find((comment) => comment.userLogin.toLowerCase() === login && isSticky(comment.body)) ?? null);
 }
 async function removeLaneLabels(options, number, config, keep) {
     for (const name of Object.values(config.lanes.labels)) {
@@ -166385,24 +166546,13 @@ function fallbackConfig() {
 }
 async function loadIdentity(options, config, baseSha, warn) {
     if (config.identity.from === "local") {
-        return { detect: config.identity.detect ?? botfaultDefaultDetect(), source: "local", unknown: false };
+        return { detect: config.identity.detect ?? botfaultDefaultDetect(), source: "local", unknown: false, config };
     }
     try {
         const text = await options.github.getFile(config.identity.botfaultConfig, baseSha);
         if (text) {
             const side = parseBotfaultSideConfig(text);
-            if (config.ci.botfault.budgetsFrom === "botfault") {
-                if (side.maxHandbacks != null)
-                    config.ci.botfault.maxHandbacks = side.maxHandbacks;
-                if (side.maxReruns != null)
-                    config.ci.botfault.maxReruns = side.maxReruns;
-                if (side.labelPrefix) {
-                    config.ci.botfault.labelPrefix = side.labelPrefix.endsWith("/")
-                        ? side.labelPrefix
-                        : `${side.labelPrefix}/`;
-                }
-            }
-            return { detect: side.detect, source: "botfault", unknown: false };
+            return { detect: side.detect, source: "botfault", unknown: false, config: withBotfaultBudgets(config, side) };
         }
     }
     catch (error) {
@@ -166410,9 +166560,30 @@ async function loadIdentity(options, config, baseSha, warn) {
     }
     if (config.identity.detect) {
         warn(`${config.identity.botfaultConfig} is missing. Using the local detect block.`);
-        return { detect: config.identity.detect, source: "local", unknown: false };
+        return { detect: config.identity.detect, source: "local", unknown: false, config };
     }
-    return { detect: null, source: "botfault", unknown: true };
+    return { detect: null, source: "botfault", unknown: true, config };
+}
+function withBotfaultBudgets(config, side) {
+    if (config.ci.botfault.budgetsFrom !== "botfault")
+        return config;
+    const prefix = side.labelPrefix
+        ? side.labelPrefix.endsWith("/")
+            ? side.labelPrefix
+            : `${side.labelPrefix}/`
+        : config.ci.botfault.labelPrefix;
+    return {
+        ...config,
+        ci: {
+            ...config.ci,
+            botfault: {
+                ...config.ci.botfault,
+                maxHandbacks: side.maxHandbacks ?? config.ci.botfault.maxHandbacks,
+                maxReruns: side.maxReruns ?? config.ci.botfault.maxReruns,
+                labelPrefix: prefix,
+            },
+        },
+    };
 }
 async function loadCodeowners(options, baseSha) {
     for (const path of CODEOWNERS_PATHS) {
@@ -166474,39 +166645,50 @@ async function loadBotfault(options, pull, config, warn) {
         return { verdict: null, stale: true };
     return { verdict: null, stale: false };
 }
+const BOTFAULT_ARTIFACT = "botfault-record";
 async function botfaultFromArtifacts(options, pullNumber, headSha) {
-    const artifacts = (await options.github.listArtifacts())
-        .filter((artifact) => !artifact.expired && artifact.name.startsWith("botfault-record"))
-        .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-        .slice(0, 8);
+    const repositoryId = options.github.repo().id;
+    const artifacts = (await options.github.listArtifacts(BOTFAULT_ARTIFACT))
+        .filter((artifact) => !artifact.expired && artifact.name === BOTFAULT_ARTIFACT)
+        .filter((artifact) => artifact.headRepositoryId != null && artifact.headRepositoryId === repositoryId)
+        .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
     let sawThisPr = false;
+    let expectedMissing = false;
+    let fresh = null;
     for (const artifact of artifacts) {
         const zip = await options.github.downloadArtifact(artifact.id);
-        const json = readJsonFromZip(zip);
-        if (!json)
-            continue;
-        let value;
-        try {
-            value = JSON.parse(json);
+        const entries = readJsonFilesFromZip(zip);
+        const records = [];
+        for (const json of entries) {
+            let value;
+            try {
+                value = JSON.parse(json);
+            }
+            catch {
+                continue;
+            }
+            if (!run_isRecord(value) || value.pr !== pullNumber)
+                continue;
+            const parsed = parseBotfaultRecord(value);
+            if (parsed)
+                records.push(parsed);
         }
-        catch {
-            continue;
-        }
-        if (!run_isRecord(value) || value.pr !== pullNumber)
-            continue;
-        const parsed = parseBotfaultRecord(value);
-        if (!parsed)
-            continue;
-        sawThisPr = true;
-        if (sameSha(parsed.headSha, headSha)) {
-            return { verdict: { ...parsed, fresh: true, source: "artifact" }, stale: false };
+        if (records.length === 0 && sameSha(artifact.headSha, headSha))
+            expectedMissing = true;
+        for (const parsed of records) {
+            sawThisPr = true;
+            if (sameSha(parsed.headSha, headSha)) {
+                fresh = { ...parsed, fresh: true, source: "artifact" };
+            }
         }
     }
-    if (!sawThisPr)
-        return null;
-    return { verdict: null, stale: true };
+    if (fresh)
+        return { verdict: fresh, stale: false };
+    if (sawThisPr || expectedMissing)
+        return { verdict: null, stale: true };
+    return null;
 }
-function excludeLogins(config, pull, agentName) {
+function excludeLogins(config, pull, agentName, commitMessages) {
     const excluded = config.review.exclude.map((handle) => handle.replace(/^@/, ""));
     if (config.review.excludeBots && (pull.userType === "Bot" || /\[bot\]$/i.test(pull.userLogin))) {
         excluded.push(pull.userLogin);
@@ -166518,7 +166700,7 @@ function excludeLogins(config, pull, agentName) {
         if (config.review.requesterFrom.includes("author") && pull.userType !== "Bot")
             excluded.push(pull.userLogin);
         if (config.review.requesterFrom.includes("coauthor")) {
-            excluded.push(...coauthorLogins(`${pull.body}\n${pull.title}`));
+            excluded.push(...coauthorLogins(commitMessages.join("\n")));
         }
     }
     return excluded;
@@ -166623,11 +166805,11 @@ function baseRecord(input) {
             : null,
         signals: input.signals ?? [],
         trace: input.trace ?? [],
-        lane: decision?.hold ? "hold" : decision?.lane ?? null,
-        hold: decision?.hold ?? false,
-        no_decision: decision?.noDecision ?? false,
+        lane: decision?.kind === "hold" ? "hold" : decision?.kind === "lane" ? decision.lane : null,
+        hold: decision?.kind === "hold",
+        no_decision: decision?.kind === "no_decision",
         skipped: input.skipped,
-        lane_without_struggle_bump: decision?.laneWithoutStruggleBump ?? null,
+        lane_without_struggle_bump: decision?.kind === "lane" ? decision.laneWithoutStruggleBump : null,
         reasons: input.reasons,
         actions: {
             labeled: input.labeled,
@@ -166656,7 +166838,9 @@ async function main() {
         setFailed("github-token is required");
         return;
     }
-    const client = ActionGitHub.create(token, github_context.repo.owner, github_context.repo.repo);
+    const repository = github_context.payload.repository;
+    const repositoryId = repository && typeof repository.id === "number" ? repository.id : null;
+    const client = ActionGitHub.create(token, github_context.repo.owner, github_context.repo.repo, repositoryId);
     const result = await runReviewsort({
         eventName: github_context.eventName,
         payload: github_context.payload,
@@ -166664,6 +166848,8 @@ async function main() {
         configPath: getInput("config") || ".github/reviewsort.yml",
         actorLogin: process.env.GITHUB_ACTOR ?? null,
         workflowName: process.env.GITHUB_WORKFLOW ?? null,
+        jobName: process.env.GITHUB_JOB ?? null,
+        commentAuthor: getInput("comment-author"),
         botfaultRecordText: getInput("botfault-record"),
         artifactFallback: parseBool(getInput("botfault-artifact-fallback"), true),
         github: client,

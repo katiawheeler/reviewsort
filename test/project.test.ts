@@ -47,11 +47,14 @@ describe("project metadata", () => {
     });
     expect(ignored).not.toContain("test/fixtures/keep.log");
     expect(ignored).not.toContain("list-files.json");
+    const tracked = execSync("git ls-files test/fixtures/keep.log", { encoding: "utf8" });
+    expect(tracked.trim()).toBe("test/fixtures/keep.log");
   });
 
   it("asks for read access to contents in the dogfood workflow", () => {
     const workflow = readFileSync(".github/workflows/reviewsort.yml", "utf8");
     expect(workflow).toContain("contents: read");
+    expect(workflow).toContain("statuses: read");
     expect(workflow).not.toContain("contents: write");
     expect(workflow).toContain("mode: shadow");
     expect(workflow).toContain("persist-credentials: false");

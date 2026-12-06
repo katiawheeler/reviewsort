@@ -1,5 +1,5 @@
 export interface NormalizedEvent {
-  kind: "workflow_run" | "ignore";
+  kind: "decide" | "ignore";
   reason: string;
   prNumbers: number[];
   headSha: string | null;
@@ -8,21 +8,62 @@ export interface NormalizedEvent {
 
 export function normalizeEvent(eventName: string, payload: unknown): NormalizedEvent {
   if (!isRecord(payload)) return ignore("The event payload was empty.");
-  if (eventName !== "workflow_run") return ignore(`Event ${eventName} is not handled. v0.1 runs on workflow_run.`);
+  if (eventName === "workflow_run") return workflowRun(payload);
+  if (eventName === "check_suite") return checkSuite(payload);
+  if (eventName === "pull_request") return pullRequest(payload);
+  return ignore(`Event ${eventName} is not handled. reviewsort runs on workflow_run, check_suite, and pull_request.`);
+}
+
+function workflowRun(payload: Record<string, unknown>): NormalizedEvent {
   const run = asRecord(payload.workflow_run);
   if (!run) return ignore("workflow_run payload is missing workflow_run.");
   const action = asString(payload.action);
   if (action !== "completed") return ignore(`workflow_run action ${action ?? "unknown"} is not completed.`);
-  const numbers = asArray(run.pull_requests)
-    .map((item) => (isRecord(item) ? asNumber(item.number) : null))
-    .filter((item): item is number => item !== null);
   return {
-    kind: "workflow_run",
+    kind: "decide",
     reason: "",
-    prNumbers: numbers,
+    prNumbers: pullNumbers(run.pull_requests),
     headSha: asString(run.head_sha),
     runId: asNumber(run.id),
   };
+}
+
+function checkSuite(payload: Record<string, unknown>): NormalizedEvent {
+  const suite = asRecord(payload.check_suite);
+  if (!suite) return ignore("check_suite payload is missing check_suite.");
+  const action = asString(payload.action);
+  if (action !== "completed") return ignore(`check_suite action ${action ?? "unknown"} is not completed.`);
+  return {
+    kind: "decide",
+    reason: "",
+    prNumbers: pullNumbers(suite.pull_requests),
+    headSha: asString(suite.head_sha),
+    runId: asNumber(suite.id),
+  };
+}
+
+function pullRequest(payload: Record<string, unknown>): NormalizedEvent {
+  const action = asString(payload.action);
+  if (action !== "ready_for_review") {
+    return ignore(`pull_request action ${action ?? "unknown"} is not ready_for_review.`);
+  }
+  const pull = asRecord(payload.pull_request);
+  if (!pull) return ignore("pull_request payload is missing pull_request.");
+  const number = asNumber(pull.number);
+  const head = asRecord(pull.head);
+  return {
+    kind: "decide",
+    reason: "",
+    prNumbers: number == null ? [] : [number],
+    headSha: head ? asString(head.sha) : null,
+    runId: null,
+  };
+}
+
+function pullNumbers(value: unknown): number[] {
+  return asArray(value)
+    .map((item) => (isRecord(item) ? asNumber(item.number) : null))
+    .filter((item): item is number => item !== null);
 }
 
 function ignore(reason: string): NormalizedEvent {

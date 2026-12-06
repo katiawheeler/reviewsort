@@ -52,11 +52,11 @@ describe("decision fixtures", () => {
 
   it.each(fixtures.map((fixture) => [fixture.name, fixture] as const))("%s", (_name, fixture) => {
     const decision = run(fixture);
-    expect(decision.hold, fixture.name).toBe(fixture.expect.hold);
-    expect(decision.noDecision, fixture.name).toBe(fixture.expect.noDecision ?? false);
-    expect(decision.lane, fixture.name).toBe(fixture.expect.lane);
+    expect(decision.kind === "hold", fixture.name).toBe(fixture.expect.hold);
+    expect(decision.kind === "no_decision", fixture.name).toBe(fixture.expect.noDecision ?? false);
+    expect(decision.kind === "lane" ? decision.lane : null, fixture.name).toBe(fixture.expect.lane);
     if (fixture.expect.laneWithout) {
-      expect(decision.laneWithoutStruggleBump).toBe(fixture.expect.laneWithout);
+      expect(decision.kind === "lane" ? decision.laneWithoutStruggleBump : null).toBe(fixture.expect.laneWithout);
     }
     const blob = decision.reasons.join("\n");
     for (const part of fixture.expect.reasonIncludes) {
@@ -89,7 +89,8 @@ describe("decision fixtures", () => {
       branch: "feature/docs",
       expect: { lane: "auto_eligible", hold: false, reasonIncludes: [] },
     });
-    expect(decision.lane).toBe("auto_eligible");
+    expect(decision.kind).toBe("lane");
+    if (decision.kind === "lane") expect(decision.lane).toBe("light");
     expect(decision.signals.find((signal) => signal.id === "size")?.value).toEqual({ lines: 63, files: 2 });
   });
 });
@@ -111,15 +112,18 @@ describe("audit sample", () => {
       }
     }
     expect(sampled).not.toBe("");
-    const base = run(fixtures[0]!);
-    expect(base.lane).toBe("auto_eligible");
+    const base = run(fixtures.find((fixture) => fixture.name.startsWith("claude-code opted"))!);
+    expect(base.kind).toBe("lane");
+    if (base.kind === "lane") expect(base.lane).toBe("auto_eligible");
     const configCopy = parseConfig(readFileSync(".github/reviewsort.yml", "utf8"));
     configCopy.audit.sampleRate = 1;
     const decision = evaluate({
-      ...inputFor(fixtures[0]!),
+      ...inputFor(fixtures.find((fixture) => fixture.name.startsWith("claude-code opted"))!),
       config: configCopy,
       headSha: sampled,
     });
+    expect(decision.kind).toBe("lane");
+    if (decision.kind !== "lane") return;
     expect(decision.lane).toBe("light");
     expect(decision.auditSampled).toBe(true);
     expect(decision.reasons.join("\n")).toContain("audit sample");
@@ -204,8 +208,12 @@ describe("ratchet", () => {
       identityUnknown: false,
       codeownersState: "ok" as const,
     };
-    expect(evaluate({ ...shared, config: base }).lane).toBe("human");
-    expect(evaluate({ ...shared, config: loosened }).lane).toBe("human");
+    const baseDecision = evaluate({ ...shared, config: base });
+    const loosenedDecision = evaluate({ ...shared, config: loosened });
+    expect(baseDecision.kind).toBe("lane");
+    expect(loosenedDecision.kind).toBe("lane");
+    if (baseDecision.kind === "lane") expect(baseDecision.lane).toBe("human");
+    if (loosenedDecision.kind === "lane") expect(loosenedDecision.lane).toBe("human");
   });
 
   it("ranks holds with human so a red CI result is never looser", () => {

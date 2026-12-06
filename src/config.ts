@@ -47,10 +47,17 @@ const detectSchema = z
   })
   .strict();
 
+const requiredCheckSchema = z
+  .object({
+    name: z.string().min(1).max(80),
+    app: z.string().min(1).max(80),
+  })
+  .strict();
+
 const agentSchema = z
   .object({
     max_lane: laneSchema.optional(),
-    require_checks: z.array(z.string().min(1).max(80)).max(20).optional(),
+    require_checks: z.array(requiredCheckSchema).max(20).optional(),
     exclude_requester_from_reviewers: z.boolean().optional(),
   })
   .strict();
@@ -269,9 +276,15 @@ const configSchema = z
   })
   .strict();
 
+export interface RequiredCheck {
+  name: string;
+  /** GitHub App slug. A job with the same name from another app does not count. */
+  app: string;
+}
+
 export interface AgentPolicy {
   maxLane: Lane;
-  requireChecks: string[];
+  requireChecks: RequiredCheck[];
   excludeRequester: boolean;
 }
 
@@ -408,8 +421,22 @@ export function builtinFloorGlobs(configPath: string, botfaultConfigPath: string
     { pattern: botfaultConfigPath, kind: "botfault-config" },
     { pattern: "**/AGENTS.md", kind: "instructions" },
     { pattern: "**/CLAUDE.md", kind: "instructions" },
+    { pattern: "**/GEMINI.md", kind: "instructions" },
     { pattern: "**/.cursorrules", kind: "instructions" },
+    { pattern: "**/.windsurfrules", kind: "instructions" },
     { pattern: ".cursor/**", kind: "instructions" },
+    { pattern: ".claude/settings.json", kind: "instructions" },
+    { pattern: "**/.claude/settings.json", kind: "instructions" },
+    { pattern: ".github/copilot-instructions.md", kind: "instructions" },
+    { pattern: "**/.github/copilot-instructions.md", kind: "instructions" },
+    { pattern: ".github/instructions/*.instructions.md", kind: "instructions" },
+    { pattern: "**/.github/instructions/*.instructions.md", kind: "instructions" },
+    { pattern: ".github/instructions/**/*.instructions.md", kind: "instructions" },
+    { pattern: "**/dependabot.yml", kind: "build" },
+    { pattern: "**/dependabot.yaml", kind: "build" },
+    { pattern: "**/Makefile", kind: "build" },
+    { pattern: ".github/actions/**", kind: "action" },
+    { pattern: "**/.github/actions/**", kind: "action" },
     { pattern: "**/action.yml", kind: "action" },
     { pattern: "**/action.yaml", kind: "action" },
     { pattern: "**/Dockerfile", kind: "build" },
@@ -466,7 +493,7 @@ function finalize(data: Parsed): ReviewsortConfig {
   const defaultRaw = data.agents.default;
   const defaultPolicy: AgentPolicy = {
     maxLane: defaultRaw?.max_lane ?? "light",
-    requireChecks: defaultRaw?.require_checks ?? [],
+    requireChecks: (defaultRaw?.require_checks ?? []).map((check) => ({ ...check })),
     excludeRequester: defaultRaw?.exclude_requester_from_reviewers ?? false,
   };
   const agents: Record<string, AgentPolicy> = { default: defaultPolicy };
@@ -476,7 +503,7 @@ function finalize(data: Parsed): ReviewsortConfig {
     if (!isLane(maxLane)) throw new ConfigError(`agents.${name}.max_lane is not a lane`);
     agents[name] = {
       maxLane,
-      requireChecks: raw.require_checks ?? defaultPolicy.requireChecks,
+      requireChecks: (raw.require_checks ?? defaultPolicy.requireChecks).map((check) => ({ ...check })),
       excludeRequester: raw.exclude_requester_from_reviewers ?? defaultPolicy.excludeRequester,
     };
   }

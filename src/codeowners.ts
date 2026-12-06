@@ -1,3 +1,5 @@
+import { compileGlobBody } from "./glob.js";
+
 export interface CodeownerMatch {
   reviewers: string[];
   teams: string[];
@@ -77,23 +79,5 @@ export function codeownersMatch(pattern: string, path: string): boolean {
 }
 
 function globToRegExp(pattern: string): string {
-  let out = "";
-  for (let i = 0; i < pattern.length; i += 1) {
-    if (pattern.startsWith("**/", i) && (i === 0 || pattern[i - 1] === "/")) {
-      out += "(?:.*/)?";
-      i += 2;
-      continue;
-    }
-    if (pattern.startsWith("**", i)) {
-      const terminal = i + 2 === pattern.length && (i === 0 || pattern[i - 1] === "/");
-      out += terminal ? ".*" : "[^/]*[^/]*";
-      i += 1;
-      continue;
-    }
-    const char = pattern[i];
-    if (char === "*") out += "[^/]*";
-    else if (char === "?") out += "[^/]";
-    else out += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  }
-  return out;
+  return compileGlobBody(pattern);
 }

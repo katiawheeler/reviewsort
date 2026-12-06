@@ -43,6 +43,8 @@ export interface CheckInfo {
   name: string;
   status: string | null;
   conclusion: string | null;
+  /** GitHub App slug that created the check, when the API sent one. */
+  app?: string | null;
 }
 
 export interface StatusInfo {
@@ -55,10 +57,14 @@ export interface ArtifactInfo {
   name: string;
   createdAt: string;
   expired: boolean;
+  /** Head SHA of the workflow run that uploaded the artifact. */
+  headSha: string;
+  /** Head repository of that workflow run. Fork uploads are not the base repo. */
+  headRepositoryId: number | null;
 }
 
 export interface GitHub {
-  repo(): { owner: string; repo: string };
+  repo(): { owner: string; repo: string; id: number | null };
   getPullRequest(number: number): Promise<PullRequestDetails>;
   listFiles(number: number): Promise<{ files: PullFile[]; truncated: boolean }>;
   listReviews(number: number): Promise<ReviewRecord[]>;
@@ -66,7 +72,8 @@ export interface GitHub {
   getFile(path: string, ref: string): Promise<string | null>;
   listChecks(sha: string): Promise<CheckInfo[]>;
   listStatuses(sha: string): Promise<StatusInfo[]>;
-  listArtifacts(): Promise<ArtifactInfo[]>;
+  /** Artifacts with this exact name, newest page first is not required. */
+  listArtifacts(name: string): Promise<ArtifactInfo[]>;
   downloadArtifact(id: number): Promise<Buffer>;
   createComment(number: number, body: string): Promise<void>;
   updateComment(commentId: number, body: string): Promise<void>;

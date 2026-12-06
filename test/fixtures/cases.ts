@@ -32,7 +32,7 @@ export interface DecisionFixture {
 const green: CheckRun[] = [{ name: "CI", status: "completed", conclusion: "success" }];
 const rabbit: CheckRun[] = [
   ...green,
-  { name: "coderabbit", status: "completed", conclusion: "success" },
+  { name: "coderabbit", status: "completed", conclusion: "success", app: "coderabbitai" },
 ];
 const red: CheckRun[] = [{ name: "CI", status: "completed", conclusion: "failure" }];
 
@@ -78,10 +78,16 @@ const srcAndTest = [
 
 export const fixtures: DecisionFixture[] = [
   {
-    name: "small human docs change is auto-eligible",
+    name: "small human docs change uses the default lane",
     files: [file("README.md", 12, 2)],
     checks: green,
-    expect: { lane: "auto_eligible", hold: false, reasonIncludes: ["auto-eligible"] },
+    expect: { lane: "light", hold: false, reasonIncludes: ["default lane"] },
+  },
+  {
+    name: "four line human readme uses the default lane",
+    files: [file("README.md", 4, 0, "@@\n+a\n+b\n+c\n+d\n")],
+    checks: green,
+    expect: { lane: "light", hold: false, reasonIncludes: ["default lane"] },
   },
   {
     name: "source without tests is light",
@@ -90,10 +96,10 @@ export const fixtures: DecisionFixture[] = [
     expect: { lane: "light", hold: false, reasonIncludes: ["no test file"] },
   },
   {
-    name: "source with tests under the auto caps is auto-eligible for a human",
+    name: "source with tests under the auto caps uses the default lane for a human",
     files: srcAndTest,
     checks: green,
-    expect: { lane: "auto_eligible", hold: false, reasonIncludes: ["auto-eligible"] },
+    expect: { lane: "light", hold: false, reasonIncludes: ["default lane"] },
   },
   {
     name: "default agent cap keeps copilot at light",
@@ -112,16 +118,16 @@ export const fixtures: DecisionFixture[] = [
     expect: { lane: "auto_eligible", hold: false, reasonIncludes: ["auto-eligible"] },
   },
   {
-    name: "missing required check is human",
+    name: "missing required check is not auto-eligible",
     files: srcAndTest,
     checks: green,
     branch: "claude/fix-route",
-    expect: { lane: "human", hold: false, reasonIncludes: ["coderabbit", "missing"] },
+    expect: { lane: "light", hold: false, reasonIncludes: ["coderabbit", "not auto-eligible"] },
   },
   {
     name: "neutral required check blocks auto",
     files: srcAndTest,
-    checks: [...green, { name: "coderabbit", status: "completed", conclusion: "neutral" }],
+    checks: [...green, { name: "coderabbit", status: "completed", conclusion: "neutral", app: "coderabbitai" }],
     branch: "claude/fix-route",
     expect: { lane: "light", hold: false, reasonIncludes: ["did not succeed"] },
   },
@@ -377,6 +383,15 @@ export const fixtures: DecisionFixture[] = [
     expect: { lane: null, hold: true, reasonIncludes: ["no check runs"] },
   },
   {
+    name: "red CI with a stale botfault record holds",
+    files: srcAndTest,
+    checks: red,
+    branch: "claude/fix-route",
+    botfault: verdict("code_bug", 1, 0, false),
+    stale: true,
+    expect: { lane: null, hold: true, reasonIncludes: ["not green", "nobody was requested"] },
+  },
+  {
     name: "stale botfault record is human",
     files: srcAndTest,
     checks: rabbit,
@@ -465,7 +480,7 @@ export const fixtures: DecisionFixture[] = [
       { name: "CI", status: "completed", conclusion: "success" },
       { name: "nightly", status: "completed", conclusion: "skipped" },
     ],
-    expect: { lane: "auto_eligible", hold: false, reasonIncludes: ["auto-eligible"] },
+    expect: { lane: "light", hold: false, reasonIncludes: ["default lane"] },
   },
   {
     name: "the running workflow check is ignored when listed",
@@ -474,13 +489,83 @@ export const fixtures: DecisionFixture[] = [
       { name: "CI", status: "completed", conclusion: "success" },
       { name: "review-routing", status: "in_progress", conclusion: null },
     ],
-    expect: { lane: "auto_eligible", hold: false, reasonIncludes: ["auto-eligible"] },
+    expect: { lane: "light", hold: false, reasonIncludes: ["default lane"] },
   },
   {
     name: "body signature detects claude and still needs coderabbit",
     files: srcAndTest,
     checks: green,
     body: "Generated with Claude Code",
-    expect: { lane: "human", hold: false, reasonIncludes: ["coderabbit", "missing"] },
+    expect: { lane: "light", hold: false, reasonIncludes: ["coderabbit", "not auto-eligible"] },
+  },
+  {
+    name: "added it.only is a skipped test",
+    files: [file("src/a.test.ts", 1, 1, "@@\n-it('a',()=>{})\n+it.only('a',()=>{})\n")],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["skip marker"] },
+  },
+  {
+    name: "lowercase agents.md is a hard floor",
+    files: [file("agents.md", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["instruction file"] },
+  },
+  {
+    name: "claude settings are a hard floor",
+    files: [file(".claude/settings.json", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["instruction file"] },
+  },
+  {
+    name: "copilot instructions are a hard floor",
+    files: [file(".github/copilot-instructions.md", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["instruction file"] },
+  },
+  {
+    name: "instruction files are a hard floor",
+    files: [file(".github/instructions/x.instructions.md", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["instruction file"] },
+  },
+  {
+    name: "GEMINI.md is a hard floor",
+    files: [file("GEMINI.md", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["instruction file"] },
+  },
+  {
+    name: "dependabot config is a hard floor",
+    files: [file(".github/dependabot.yml", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["build or action"] },
+  },
+  {
+    name: "Makefile is a hard floor",
+    files: [file("Makefile", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["build or action"] },
+  },
+  {
+    name: "a composite action is a hard floor",
+    files: [file(".github/actions/setup/action.yml", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["action definition"] },
+  },
+  {
+    name: "windsurf rules are a hard floor",
+    files: [file(".windsurfrules", 3, 0)],
+    checks: green,
+    expect: { lane: "human", hold: false, reasonIncludes: ["instruction file"] },
+  },
+  {
+    name: "a required check from another app does not count",
+    files: srcAndTest,
+    checks: [
+      ...green,
+      { name: "coderabbit", status: "completed", conclusion: "success", app: "github-actions" },
+    ],
+    branch: "claude/fix-route",
+    expect: { lane: "light", hold: false, reasonIncludes: ["not auto-eligible"] },
   },
 ];
