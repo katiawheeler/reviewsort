@@ -1,0 +1,10 @@
+node_modules/
+coverage/
+.env
+.env.*
+.DS_Store
+*.tsbuildinfo
+.eslintcache
+
+# Do not ignore test fixtures. A broad *.log rule hid botfault's classifier fixtures.
+# Fixture paths under test/fixtures/ must stay tracked, including any .log files.
