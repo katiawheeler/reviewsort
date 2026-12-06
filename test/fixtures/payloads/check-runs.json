@@ -1,0 +1,17 @@
+{
+  "total_count": 2,
+  "check_runs": [
+    {
+      "name": "CI",
+      "status": "completed",
+      "conclusion": "success",
+      "app": { "slug": "github-actions", "name": "GitHub Actions" }
+    },
+    {
+      "name": "coderabbit",
+      "status": "completed",
+      "conclusion": "success",
+      "app": { "slug": "coderabbitai", "name": "CodeRabbit" }
+    }
+  ]
+}

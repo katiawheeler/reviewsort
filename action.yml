@@ -1,0 +1,41 @@
+name: reviewsort
+description: "Decide how much human review an agent's pull request needs, and who should do it. Never approves or merges."
+author: Katia Wheeler
+branding:
+  icon: git-pull-request
+  color: blue
+inputs:
+  config:
+    description: Path of the reviewsort config file. It is read from the base branch through the API, never from a pull request checkout.
+    required: false
+    default: .github/reviewsort.yml
+  mode:
+    description: "shadow (default) writes one sticky comment. live also sets the lane label and requests reviewers. Empty uses the mode in the config file, which itself defaults to shadow."
+    required: false
+    default: ""
+  github-token:
+    description: Token with contents:read, pull-requests:write, issues:write, checks:read, statuses:read, and actions:read. Defaults to the workflow token.
+    required: false
+    default: ${{ github.token }}
+  botfault-record:
+    description: botfault/v1 JSON record, usually the record output of a botfault step in the same job. A record whose head_sha is not this pull request head is stale.
+    required: false
+    default: ""
+  botfault-artifact-fallback:
+    description: When botfault-record is empty, look for a botfault-record artifact for this pull request.
+    required: false
+    default: "true"
+  comment-author:
+    description: Login that owns the sticky comment. Only a comment from this login is updated. Defaults to github-actions[bot], the login of the default GITHUB_TOKEN. A personal access token or a GitHub App posts as a different login, so set this to that login or every run creates a new comment.
+    required: false
+    default: "github-actions[bot]"
+outputs:
+  lane:
+    description: auto_eligible, light, human, hold, no_decision, or skipped.
+  record:
+    description: JSON record (reviewsort/v1) for the first pull request.
+  hold:
+    description: "true when nobody should be requested because the pull request is not ready."
+runs:
+  using: node24
+  main: dist/index.js
