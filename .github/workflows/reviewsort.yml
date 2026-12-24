@@ -1,0 +1,45 @@
+name: review-routing
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  check_suite:
+    types: [completed]
+  pull_request:
+    types: [ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+  actions: read
+
+concurrency:
+  # One key for workflow_run, check_suite, and pull_request. Cancel is off so a
+  # run is not cut between the label write and the sticky comment.
+  group: reviewsort-${{ github.event.workflow_run.head_branch || github.event.check_suite.head_branch || github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  route:
+    # Same-repo heads only. A fork label is a write, and this job does not run for forks.
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.id == github.repository_id) ||
+      (github.event_name == 'check_suite' && github.event.check_suite.head_repository.id == github.repository_id) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    steps:
+      # pull_request runs the workflow file from the head branch. This checkout
+      # stays on the default branch. The action reads the pull request through the API.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: ./
+        with:
+          config: .github/reviewsort.yml
+          mode: shadow
+          botfault-artifact-fallback: "true"

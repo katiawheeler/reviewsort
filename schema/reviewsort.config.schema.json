@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/katiawheeler/reviewsort/schema/reviewsort.config.schema.json",
+  "title": "reviewsort config",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": { "const": 1 },
+    "mode": { "enum": ["shadow", "live"], "default": "shadow" },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "from": { "enum": ["botfault", "local"], "default": "botfault" },
+        "botfault_config": { "type": "string", "default": ".github/botfault.yml" },
+        "detect": { "$ref": "#/$defs/detect" }
+      }
+    },
+    "lanes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "labels": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "auto_eligible": { "type": "string", "default": "review/auto-eligible" },
+            "light": { "type": "string", "default": "review/light" },
+            "human": { "type": "string", "default": "review/human" }
+          }
+        },
+        "fork": { "type": "string", "default": "needs-human" },
+        "default": { "$ref": "#/$defs/lane", "default": "light" }
+      }
+    },
+    "signals": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "size": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ignore": { "type": "array", "items": { "type": "string" } },
+            "auto_max_lines": { "type": "integer", "minimum": 0 },
+            "auto_max_files": { "type": "integer", "minimum": 0 },
+            "light_max_lines": { "type": "integer", "minimum": 0 },
+            "light_max_files": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "sensitive_paths": { "type": "array", "items": { "type": "string" } },
+        "tests": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "test_globs": { "type": "array", "items": { "type": "string" } },
+            "source_globs": { "type": "array", "items": { "type": "string" } },
+            "deleted_or_skipped_tests": { "$ref": "#/$defs/lane" },
+            "source_without_tests": { "$ref": "#/$defs/lane" }
+          }
+        },
+        "dependencies": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "manifest_globs": { "type": "array", "items": { "type": "string" } },
+            "on_change": { "$ref": "#/$defs/lane" }
+          }
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/agent" }
+    },
+    "ci": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "require": { "const": "green" },
+        "ignore_checks": { "type": "array", "items": { "type": "string" } },
+        "ignore_own_workflow": { "type": "boolean", "default": true },
+        "botfault": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "hold_while": { "type": "array", "items": { "type": "string" } },
+            "human_on": { "type": "array", "items": { "type": "string" } },
+            "closed_no_decision": { "type": "array", "items": { "type": "string" } },
+            "struggle_bumps_lane": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "handbacks_used": { "type": "integer", "minimum": 0 },
+                "to": { "enum": ["light", "human"] }
+              }
+            },
+            "max_handbacks": { "type": "integer", "minimum": 0 },
+            "max_reruns": { "type": "integer", "minimum": 0 },
+            "on_stale": { "enum": ["human", "hold", "ignore"] },
+            "label_prefix": { "type": "string" },
+            "budgets_from": { "enum": ["botfault", "config"] }
+          }
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reviewers_from": { "enum": ["CODEOWNERS", "none"] },
+        "fallback": { "type": "array", "items": { "type": "string" } },
+        "light": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "count": { "type": "integer", "minimum": 1 } }
+        },
+        "human": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "count": { "type": "integer", "minimum": 1 },
+            "require_code_owner": { "type": "boolean" }
+          }
+        },
+        "exclude": { "type": "array", "items": { "type": "string" } },
+        "exclude_bots": { "type": "boolean" },
+        "requester_from": {
+          "type": "array",
+          "items": { "enum": ["assignee", "coauthor", "author"] }
+        }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sample_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+        "artifact": { "type": "boolean" },
+        "keep_comment_history": { "type": "boolean" }
+      }
+    }
+  },
+  "$defs": {
+    "lane": { "enum": ["auto_eligible", "light", "human"] },
+    "detect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "authors": { "type": "array", "items": { "type": "string" } },
+        "branch_prefixes": { "type": "array", "items": { "type": "string" } },
+        "body_signatures": { "type": "array", "items": { "type": "string" } },
+        "commit_trailers": { "type": "array", "items": { "type": "string" } },
+        "agent_names": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_lane": { "$ref": "#/$defs/lane" },
+        "require_checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "app"],
+            "properties": {
+              "name": { "type": "string" },
+              "app": { "type": "string", "description": "GitHub App slug that posted the check." }
+            }
+          }
+        },
+        "exclude_requester_from_reviewers": { "type": "boolean" }
+      }
+    }
+  }
+}

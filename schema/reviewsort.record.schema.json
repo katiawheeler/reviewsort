@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/katiawheeler/reviewsort/schema/reviewsort.record.schema.json",
+  "title": "reviewsort/v1 record",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema",
+    "repo",
+    "pr",
+    "head_sha",
+    "base_sha",
+    "run_id",
+    "policy",
+    "mode",
+    "lane",
+    "reasons",
+    "actions",
+    "ts"
+  ],
+  "properties": {
+    "schema": { "const": "reviewsort/v1" },
+    "repo": { "type": "string" },
+    "pr": { "type": "integer" },
+    "head_sha": { "type": "string" },
+    "base_sha": { "type": "string" },
+    "run_id": { "type": ["integer", "null"] },
+    "policy": {
+      "type": "object",
+      "required": ["path", "ref", "sha256"],
+      "properties": {
+        "path": { "type": "string" },
+        "ref": { "type": "string" },
+        "sha256": { "type": "string" }
+      }
+    },
+    "mode": { "enum": ["shadow", "live"] },
+    "agent": {
+      "type": ["object", "null"],
+      "properties": {
+        "name": { "type": "string" },
+        "detected_by": { "enum": ["author", "branch_prefix", "body_signature", "commit_trailer"] },
+        "source": { "enum": ["botfault", "local"] }
+      }
+    },
+    "ci": {
+      "type": "object",
+      "properties": {
+        "state": { "enum": ["green", "pending", "red", "missing"] },
+        "checks": { "type": "integer" }
+      }
+    },
+    "lane": { "enum": ["auto_eligible", "light", "human", "hold", null] },
+    "hold": { "type": "boolean" },
+    "reasons": { "type": "array", "items": { "type": "string" } },
+    "actions": {
+      "type": "object",
+      "properties": {
+        "labeled": { "type": ["string", "null"] },
+        "reviewers_requested": { "type": "array", "items": { "type": "string" } },
+        "dry_run": { "type": "boolean" }
+      }
+    },
+    "ts": { "type": "string" }
+  }
+}

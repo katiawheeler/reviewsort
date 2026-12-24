@@ -1,0 +1,83 @@
+import { compileGlobBody } from "./glob.js";
+
+export interface CodeownerMatch {
+  reviewers: string[];
+  teams: string[];
+  /** Original @user and @org/team handles, for the comment. */
+  handles: string[];
+  /** pattern → owners, last matching rule per file, for the comment. */
+  patterns: string[];
+}
+
+export function matchCodeowners(content: string, paths: readonly string[]): CodeownerMatch {
+  const rules = parseRules(content);
+  const targets = paths.length > 0 ? paths : ["README.md"];
+  const owners = new Set<string>();
+  const patterns: string[] = [];
+  for (const path of targets) {
+    let matched: OwnerRule | null = null;
+    for (const rule of rules) {
+      if (codeownersMatch(rule.pattern, path)) matched = rule;
+    }
+    if (!matched) continue;
+    patterns.push(matched.pattern);
+    for (const owner of matched.owners) owners.add(owner);
+  }
+  const reviewers: string[] = [];
+  const teams: string[] = [];
+  const handles: string[] = [];
+  for (const owner of owners) {
+    if (!owner.startsWith("@")) continue;
+    const name = owner.slice(1);
+    if (name.includes("/")) {
+      const slug = name.split("/")[1];
+      if (slug) {
+        teams.push(slug);
+        handles.push(owner);
+      }
+    } else if (name) {
+      reviewers.push(name);
+      handles.push(owner);
+    }
+  }
+  return { reviewers, teams, handles, patterns };
+}
+
+interface OwnerRule {
+  pattern: string;
+  owners: string[];
+}
+
+function parseRules(content: string): OwnerRule[] {
+  const rules: OwnerRule[] = [];
+  for (const raw of content.split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    const pattern = parts[0];
+    if (!pattern) continue;
+    rules.push({ pattern, owners: parts.slice(1) });
+  }
+  return rules;
+}
+
+export function codeownersMatch(pattern: string, path: string): boolean {
+  const normalized = path.replace(/^\/+/, "").replace(/\\/g, "/");
+  let source = pattern.trim();
+  const anchored = source.startsWith("/");
+  source = source.replace(/^\/+/, "");
+  const directory = source.endsWith("/");
+  if (directory) source = source.slice(0, -1);
+  const body = globToRegExp(source);
+  if (directory) {
+    const rooted = anchored || source.includes("/");
+    const prefix = rooted ? "^" : "(?:^|/)";
+    return new RegExp(`${prefix}${body}(?:/|$)`).test(normalized);
+  }
+  if (!anchored && !pattern.includes("/")) return new RegExp(`(^|/)${body}$`).test(normalized);
+  return new RegExp(`^${body}$`).test(normalized);
+}
+
+function globToRegExp(pattern: string): string {
+  return compileGlobBody(pattern);
+}
